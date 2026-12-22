@@ -33,7 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add aarch64-apple-ios-sim
+      # Installed, not run with npx: Xcode calls the same command again, and with npx that needs a package.json.
+      - run: npm install -g @tauri-apps/cli@2
       - working-directory: app
         run: |
-          npx --yes @tauri-apps/cli@2 ios init --ci
-          npx --yes @tauri-apps/cli@2 ios build --target aarch64-sim --ci
+          tauri ios init --ci
+          tauri ios build --target aarch64-sim --ci
