@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end checks against the real Docker, in a throwaway FORGE_HOME.
-# Usage: tests/e2e.sh [switch] [guards] [agent] [public] [keeper] [devices] [hostile] [links] [buttons] [helper]   (all of them, side by side, without arguments)
+# Usage: tests/e2e.sh [switch] [guards] [agent] [public] [keeper] [devices] [hostile] [links] [buttons] [helper] [setup] [away]   (all of them, side by side, without arguments)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 forge=${FORGE_BIN:-$PWD/target/debug/forge}
 if [ $# -ne 1 ]; then
-  parts=("${@:-switch}"); [ $# -eq 0 ] && parts=(switch guards agent public keeper devices hostile links buttons helper)
+  parts=("${@:-switch}"); [ $# -eq 0 ] && parts=(switch guards agent public keeper devices hostile links buttons helper setup away)
   code=0; pids=()
   for p in "${parts[@]}"; do "$0" "$p" & pids+=($!); done
   for p in "${pids[@]}"; do wait "$p" || code=1; done
@@ -33,8 +33,8 @@ trap cleanup EXIT
 is() { if [[ "$2" == *"$3"* ]]; then echo "ok   $part: $1"; else echo "FAIL $part: $1"; echo "     wanted: $3"; echo "     got: ${2:0:900}"; failed=1; fi; }
 not() { if [[ "$2" != *"$3"* ]]; then echo "ok   $part: $1"; else echo "FAIL $part: $1 (found $3)"; failed=1; fi; }
 cp -r tests/fixtures/shop "$work/shop"; echo "API_KEY=file-secret-must-stay-hidden" > "$work/shop/api/.env"
-case $part in switch) n=1;; guards) n=2;; agent) n=3;; public) n=4;; keeper) n=5;; devices) n=6;; hostile) n=7;; links) n=8;; buttons) n=9;; helper) n=0;; esac
-api=1808$n; web=1300$n; [ -z "${FORGE_WINDOWS:-}" ] || { api=1908$n; web=1400$n; }
+case $part in switch) n=1;; guards) n=2;; agent) n=3;; public) n=4;; keeper) n=5;; devices) n=6;; hostile) n=7;; links) n=8;; buttons) n=9;; helper) n=0;; away) n=11;; setup) n=12;; esac
+api=$((18080+n)); web=$((13000+n)); [ -z "${FORGE_WINDOWS:-}" ] || { api=$((19080+n)); web=$((14000+n)); }
 sed -i "s/18080/$api/" "$work"/shop/api/{server.js,.env.example}; sed -i "s/13000/$web/" "$work/shop/web/server.js"
 get() { curl -s -m 10 "http://localhost:$1"; }
 
@@ -113,15 +113,22 @@ public() {
   $forge env add "$name" demo >/dev/null
   echo "http://localhost:$api" | $forge env set "$name" demo API_URL --app web >/dev/null
   $forge start "$name" demo >/dev/null 2>&1
-  out=$($forge share "$name" web --public --with api --minutes 1 2>&1); is "links" "$out" trycloudflare.com
-  link=$(grep -oE 'web: https://[^ ]+' <<<"$out" | cut -d' ' -f2); host=${link#https://}
-  # This computer's own resolver may have remembered that the new name didn't exist.
-  open() { ip=$(curl -s -m 5 "https://dns.google/resolve?name=$host&type=A" | grep -oE '"data":"[0-9.]+' | head -1 | cut -d'"' -f4); curl -s -m 10 --resolve "$host:443:${ip:-127.0.0.1}" "$link"; }
-  for _ in 1 2 3 4 5 6; do page=$(open); [[ $page == *host* ]] && break; sleep 3; done
-  is "opens from the internet" "$page" "\"host\":\"localhost:$web\""
+  out=$($forge share "$name" web --public --with api --minutes 3 2>&1); is "links" "$out" trycloudflare.com
+  code=$(grep -oE 'Passcode: [0-9]{6}$' <<<"$out" | cut -d' ' -f2); is "a passcode" "[${#code}]" "[6]"
+  # Asking for a new name too early makes resolvers remember that it doesn't exist. All these names have one address.
+  edge=$(curl -s -m 10 "https://dns.google/resolve?name=api.trycloudflare.com&type=A" | grep -oE '"data":"[0-9.]+' | head -1 | cut -d'"' -f4)
+  open() { link=$(grep -oE "^$1: https://[^ ]+" <<<"$out" | tr -d '\r' | cut -d' ' -f2); host=${link#https://}; shift; curl -sS -m 10 --resolve "$host:443:$edge" "$@" "$link" 2>&1; }
+  for _ in 1 2 3 4 5 6; do page=$(open web -H 'Accept: text/html'); [[ $page == *passcode* ]] && break; sleep 3; done
+  is "asks for the passcode" "$page" "Enter the passcode"; not "shows nothing of the app" "$page" localhost
+  is "a wrong one opens nothing" "$(open web -H 'Accept: text/html' -d forge-passcode=12345)" "six digits"
+  page=$(open web -c "$work/jar" -b "$work/jar" -L --post303 -d "forge-passcode=$code"; open web -b "$work/jar")
+  is "the right one opens the page" "$page" "\"host\":\"localhost:$web\""
   is "calls the shared api" "$page" '"api":"https://'
-  is "status shows the link" "$($forge status "$name")" "public"
-  for _ in $(seq 40); do left=$(docker ps -aq --filter "label=forge.project=$name" --filter label=forge.role=share); [ -z "$left" ] && break; sleep 2; done
+  is "the page's calls reach the api" "$(open api)" '"items"'
+  is "a person is asked at the api too" "$(open api -H 'Accept: text/html')" "Enter the passcode"
+  is "status shows link and passcode" "$($forge status "$name")" "(public, passcode $code"
+  not "the passcode is on no command line" "$(docker inspect -f '{{.Path}} {{.Args}} {{.Config.Labels}}' "fg-$name.gate.web" "fg-$name.share.web"; docker logs "fg-$name.gate.web" 2>&1)" "$code"
+  for _ in $(seq 100); do left=$(docker ps -aq --filter "label=forge.project=$name" --filter label=forge.role=share); [ -z "$left" ] && break; sleep 2; done
   is "closes on its own" "[$left]" "[]"; is "app still runs" "$(get $web)" host
 }
 
@@ -241,9 +248,9 @@ helper() {
   is "it can read the job" "$job" "quick please"; is "with the error, without the key" "$job" "it said [API_KEY]"; not "no key at all" "$job" secret-of-mine
   is "T3 Code takes it" "$($forge ask agent "{\"project\":\"$name\",\"with\":\"t3\",\"env\":\"demo\"}" 2>&1)" "A new thread"
   is "in the project, added when it is new" "$(cat "$OUT/t3")" "$work/shop project add ."
-  is "about the buttons" "$(cat "$OUT/message")" "Set up the buttons"
+  is "about the buttons" "$(cat "$OUT/message")" "Set up the project"
   not "an error is never run" "$(ls "$work")" oops
-  is "or the text to copy" "$($forge ask agent "{\"project\":\"$name\",\"with\":\"copy\"}")" "Set up the buttons"
+  is "or the text to copy" "$($forge ask agent "{\"project\":\"$name\",\"with\":\"copy\"}")" "Set up the project"
 }
 
 links() {
@@ -255,6 +262,113 @@ links() {
   $forge start "$name" demo >/dev/null 2>&1
   $forge env service "$name" demo postgres local >/dev/null
   is "what runs now counts, not only what is saved" "$($forge share "$name" web --public 2>&1)" "since its last start"
+}
+# A container is the laptop: another computer, with its own ports and a network that can be cut.
+setup() {
+  ask() { printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$1" "$2" | $forge mcp; }
+  made() { cat "$work/shop/api/gen/runs" 2>/dev/null | wc -l; }
+  cd "$work/shop"; printf 'node_modules\ngen\ndist\n.env\n' > .gitignore; git init -q; git add -A >/dev/null 2>&1; cd - >/dev/null
+  # Counts its runs outside of what is cleaned up.
+  echo 'const fs=require("fs");fs.mkdirSync("gen",{recursive:true});fs.appendFileSync("runs","x\n");fs.copyFileSync("runs","gen/runs");fs.writeFileSync("gen/big","x".repeat(2e6));fs.writeFileSync("gen/key","["+(process.env.API_KEY||"")+"]")' > "$work/shop/api/gen.js"
+  printf 'TENANT=blue\nAPI_KEY=key-of-blue\n' | $forge env import "$name" demo - --app api >/dev/null
+  steps="{\"project\":\"$name\",\"steps\":[{\"name\":\"Make the client\",\"app\":\"api\",\"command\":\"node gen.js\",\"makes\":[\"gen\"],\"from\":[\"package.json\"]}]}"
+  is "a step can't leave its app" "$(ask set_init "${steps/\[\\\"gen\\\"\]/[\\\"../x\\\"]}" ; ask set_init "$(sed 's/"makes":\["gen"\]/"makes":["..\/x"]/' <<<"$steps")")" "inside the app"
+  is "an agent says what a fresh clone needs" "$(ask set_init "$steps")" saved
+  is "it runs before the start" "$($forge start "$name" demo 2>&1)" "set-up: Make the client"; is "once" "$(made)" 1
+  is "without the user's keys" "$(cat "$work/shop/api/gen/key")" "[]"
+  $forge restart "$name" >/dev/null 2>&1; is "not again when nothing changed" "$(made)" 1
+  rm -r "$work/shop/api/gen"; $forge restart "$name" >/dev/null 2>&1; is "again when what it makes is gone" "$(made)" 2
+  echo >> "$work/shop/api/package.json"; $forge restart "$name" >/dev/null 2>&1; is "again when what it reads changed" "$(made)" 3
+  $forge seed "$name" demo --app api --command 'npm run seed' >/dev/null 2>&1
+  mkdir -p "$work/shop/web/node_modules/a" "$work/shop/web/dist" "$work/shop/web/uploads"; for f in node_modules/a/b dist/b uploads/b; do head -c 3000000 /dev/zero > "$work/shop/web/$f"; done
+  is "nothing goes while it runs" "$($forge clean "$name" --yes 2>&1)" "is running. Stop it first"
+  $forge stop "$name" >/dev/null; out=$($forge clean "$name" --yes 2>&1)
+  is "cleans up packages, builds and what steps make" "$out" "freed"; is "the packages in Docker too" "$out" "packages of api"
+  is "code, uploads and .env stay" "$(cd "$work/shop"; ls -d api/.env api/server.js web/uploads/b web/server.js web/dist web/node_modules api/gen 2>/dev/null | xargs)" "api/.env api/server.js web/server.js web/uploads/b"
+  docker volume create "fg-packages-$name-stranger-web" >/dev/null
+  not "packages of another Forge aren't offered" "$($forge ask clean_look '{}' 2>&1)" "stranger"
+  is "nothing is left to clean" "$($forge clean "$name" --yes 2>&1)" "nothing to clean up"
+  out=$($forge start "$name" demo 2>&1); is "the next start puts it all back" "$out" "api: running"; is "with its steps" "$out" "set-up: Make the client"
+  is "and the data is still there" "$(get $api)" '"items":2'
+  is "a person's typed name is needed for all projects" "$($forge clean --yes </dev/null 2>&1)" "only a person"
+  $forge step "$name" "Always fails" --app web --command 'echo no-such-thing; exit 3' </dev/null >/dev/null; $forge stop "$name" >/dev/null
+  out=$($forge start "$name" demo 2>&1); is "a step that fails is named" "$out" 'the set-up step "Always fails" failed'; is "with its output" "$out" no-such-thing
+  $forge step "$name" "Always fails" --remove </dev/null >/dev/null
+  $forge recipe "$name" >/dev/null; is "teammates get the steps" "$(cat "$work/shop/forge.toml")" "[[init]]"
+  # A folder with many projects, one of them a fresh clone of this one.
+  mkdir "$work/code"; cp -r "$work/shop" "$work/code/$name-two"; rm -r "$work/code/$name-two/api/gen"; mkdir "$work/code/$name-site"
+  echo '{"scripts":{"dev":"node x.js"}}' > "$work/code/$name-site/package.json"; echo 'A=one' > "$work/code/$name-site/.env"; echo 'A=two' > "$work/code/$name-site/.env.local"; echo 'A=real' > "$work/code/$name-site/.env.production"; echo 'A=' > "$work/code/$name-site/.env.example"
+  out=$($forge import "$work/code" 2>&1); is "finds the projects in a folder" "$out" "2 projects are in there"; is "and their variables" "$out" ".env, .env.local, .env.production"
+  out=$($forge import "$work/code/$name-site" 2>&1); is "makes environments of .env files" "$out" "dev from .env.local"; is "a real one is protected" "$($forge list)" "dev, local, production (protected)"
+  is "takes the steps along" "$($forge import "$work/code/$name-two" --no-variables >/dev/null 2>&1; $forge ask project "{\"project\":\"$name-two\"}")" '"due":true'
+  out=$($forge import https://github.com/pyANSH/forge-local --into "$work/clones" 2>&1); is "clones a git address" "$out" "cloning forge-local"; is "into the chosen folder" "$(ls "$work/clones/forge-local")" Cargo.toml
+  is "a strange address is refused" "$($forge import "ext::sh -c id" 2>&1)" "no folder"
+}
+
+away() {
+  [ -n "${FORGE_WINDOWS:-}" ] && { echo "note away: left out, its laptop is a Linux container"; return; }
+  export FORGE_PORT=41389; box=e2e-laptop; docker rm -f $box >/dev/null 2>&1; docker network create $box >/dev/null 2>&1
+  $forge env add "$name" demo >/dev/null; $forge start "$name" demo >/dev/null 2>&1
+  serve() { $forge serve "$@" >"$work/code" 2>"$work/serve.log" </dev/null & server=$!; }
+  serve --home --pair; for _ in $(seq 40); do grep -q forge: "$work/code" && break; sleep 0.3; done
+  docker run -d --init --name $box -v "$forge:/usr/local/bin/forge:ro" -e FORGE_HOME=/tmp/forge node:24 sleep 3000 >/dev/null
+  box() { docker exec $box "$@" 2>&1; }
+  # Both networks of the container lead to this computer.
+  way() { docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$1"; }
+  code=$(sed -E "s#^(forge:[^/]+/[^/]+/[^/]+)/[^/]+/#\1/$(way bridge),$(way $box)/#" "$work/code"); key=${code#forge:}; key=${key%%/*}
+  laptop() { box forge ask "$1" "$2" --computer "$key"; }
+  page() { box curl -s -m 30 -H 'Accept: text/html' "localhost:${1:-$web}"; }
+  is "pairs" "$(box forge ask pair "{\"code\":\"$code\",\"name\":\"Laptop\"}")" "$key"
+  is "one press opens a project" "$(laptop open "{\"project\":\"$name\",\"app\":\"web\"}")" "\"address\":\"http://localhost:$web\",\"notes\":[]"
+  docker exec -d $box forge serve; sleep 2
+  is "the page, at its usual address" "$(page)" '"host"'; is "its api too" "$(page $api)" '"items"'
+  is "also over IPv6" "$(box curl -s -g -m 20 "http://[::1]:$web")" '"host"'
+  t=$(date +%s%N); is "many at once" "$(box sh -c "seq 60 | xargs -P 12 -I{} curl -s -m 30 -o /dev/null -w '%{http_code}\n' localhost:$web" | sort | uniq -c)" "60 200"; echo "note $part: 60 connections took $((($(date +%s%N)-t)/1000000)) ms"
+  docker restart -t 1 $box >/dev/null; docker exec -d $box forge serve; sleep 2
+  is "still there after the laptop restarted" "$(page)" '"host"'
+  docker network disconnect bridge $box; is "without a network it says so" "$(page)" "can't be reached"
+  docker network connect $box $box; is "back on another network" "$(page)" '"host"'
+  # Asleep with a connection open: nothing says goodbye.
+  held() { ss -Htn state established "( sport = :$FORGE_PORT )" | wc -l; }
+  docker exec -d $box node -e "require('net').connect($web,'127.0.0.1').write('GET / HTTP/1.1\r\nHost: x\r\n')"; sleep 1.5; before=$(held)
+  docker network disconnect $box $box; for _ in $(seq 40); do [ "$(held)" = 0 ] && break; sleep 2; done
+  is "a sleeping laptop's connections are let go" "$([ "$before" -gt 0 ] && echo some) to $(held)" "some to 0"
+  docker network connect bridge $box
+  kill $server; wait $server 2>/dev/null; is "Forge is off at home" "$(page)" "can't be reached"
+  serve; sleep 1; is "Forge is on again at home" "$(page)" '"host"'
+  $forge stop "$name" >/dev/null; is "a stopped project is named" "$(page)" "$name isn't running"
+  python3 -I -c "import socket,time;s=socket.socket();s.setsockopt(1,2,1);s.bind(('127.0.0.1',$web));s.listen();time.sleep(60)" & taken=$!; sleep 0.5
+  is "starts from the laptop" "$(laptop start "{\"project\":\"$name\",\"env\":\"demo\"}")" "port $web is taken"
+  is "under another number at home, the same here" "$(page)" '"host"'
+  kill $taken; wait $taken 2>/dev/null
+  $forge ask env_protect "{\"project\":\"$name\",\"env\":\"demo\",\"on\":true}" >/dev/null
+  is "a protected one needs the typed name" "$(laptop start "{\"project\":\"$name\",\"env\":\"demo\"}")" "type demo to confirm"
+  docker restart -t 1 $box >/dev/null; docker exec -d $box node -e "require('http').createServer((q,r)=>r.end('mine')).listen($web)"; sleep 1
+  is "a port that is used on the laptop is said" "$(laptop open "{\"project\":\"$name\",\"app\":\"web\"}")" "Port $web is used by another program on this device"
+  is "closes" "$(laptop close_here "{\"project\":\"$name\"}")" true; not "and stays closed" "$(box cat /tmp/forge/state.json)" '"outside"'
+  # By itself: what runs at home is open on the laptop.
+  soon() { for _ in $(seq 30); do case "$(page "${2:-$web}")" in *"$1"*) echo yes; return;; esac; sleep 0.5; done; echo "no: $(page "${2:-$web}")"; }
+  $forge env add "$name" open >/dev/null
+  docker restart -t 1 $box >/dev/null; $forge stop "$name" >/dev/null; docker exec -d $box forge serve; sleep 3
+  $forge start "$name" open >/dev/null 2>&1; sleep 2; is "what the user closed stays closed" "[$(page)]" "[]"
+  box forge ask sync "{\"key\":\"$key\",\"on\":true}" >/dev/null; $forge restart "$name" >/dev/null 2>&1
+  is "opens by itself when it starts at home" "$(soon '"host"')" yes; is "its api too, same port" "$(soon '"items"' $api)" yes
+  is "the page sees the usual address" "$(page)" "\"host\":\"localhost:$web\""
+  lan=$(box hostname -i | cut -d' ' -f1); far=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -1)
+  knock() { docker run --rm --network "$1" --entrypoint nc alpine/socat -z -w 2 "$2" "$3" >/dev/null 2>&1 && echo open || echo shut; }
+  is "another device on the network can't open the laptop's copy" "$(knock bridge "$lan" $web) $(knock bridge "$lan" $api)" "shut shut"
+  is "nor the apps at home" "$(knock bridge "$far" $web) $(knock bridge "$far" $api) $(knock bridge "$(way bridge)" $web)" "shut shut shut"
+  is "it only finds the locked door" "$(knock bridge "$(way bridge)" $FORGE_PORT)" open
+  is "which tells a stranger nothing" "[$(docker run --rm --entrypoint sh alpine/socat -c "printf 'GET / HTTP/1.1\r\n\r\n' | socat -T 3 - TCP:$(way bridge):$FORGE_PORT" 2>/dev/null | wc -c)]" "[0]"
+  is "an unpaired Forge is turned away" "$(docker run --rm -v "$forge:/usr/local/bin/forge:ro" -v "$work/thief:/tmp/forge" -e FORGE_HOME=/tmp/forge node:24 sh -c "forge list >/dev/null; mkdir -p /tmp/forge; echo '{\"computers\":{\"$key\":{\"name\":\"R\",\"addresses\":[\"$(way bridge):$FORGE_PORT\"]}}}' > /tmp/forge/state.json; forge ask overview --computer $key" 2>&1)" "refused this device"
+  docker run --rm -v "$work/thief:/t" --entrypoint sh alpine/socat -c 'rm -rf /t/*' >/dev/null 2>&1
+  $forge stop "$name" >/dev/null; for _ in $(seq 20); do [ -z "$(page)" ] && break; sleep 0.5; done; is "and closes by itself when it stops" "[$(page)]" "[]"
+  docker exec -d $box node -e "const s=require('http').createServer((q,r)=>r.end('mine')).listen($web);setTimeout(()=>process.exit(),14000)"; sleep 0.5
+  $forge start "$name" open >/dev/null 2>&1; sleep 1; is "the laptop's own program keeps its port" "$(page)" mine
+  is "and it moves back when the port is free" "$(soon '"host"')" yes
+  $forge ask remove_device "{\"key\":\"$($forge ask devices | grep -oE '"key":"[0-9a-f]{64}"' | head -1 | cut -d'"' -f4)\"}" >/dev/null
+  is "a removed laptop is out" "$(laptop overview '{}')" "refused this device"
+  kill $server; wait $server 2>/dev/null; docker rm -f $box >/dev/null; docker network rm $box >/dev/null
 }
 $part
 exit $failed

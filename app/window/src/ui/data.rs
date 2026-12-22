@@ -15,6 +15,9 @@ pub struct Named {
     pub name: String,
     #[serde(default)]
     pub seen: u64,
+    /// What runs on that computer opens here too, at the same ports.
+    #[serde(default)]
+    pub sync: bool,
 }
 
 #[derive(Deserialize, Clone, PartialEq)]
@@ -76,6 +79,49 @@ pub struct Info {
     /// Another computer can have a Forge from before there were buttons.
     #[serde(default)]
     pub buttons: Option<Vec<Button>>,
+    #[serde(default)]
+    pub init: Option<Vec<Step>>,
+}
+/// What a fresh clone needs before its apps can start.
+#[derive(Deserialize, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct Step {
+    pub name: String,
+    pub app: String,
+    pub command: String,
+    pub makes: Vec<String>,
+    pub from: Vec<String>,
+    pub agent: bool,
+    pub due: bool,
+}
+
+/// What a look at a folder or a clone brought up.
+#[derive(Deserialize)]
+pub struct Looked {
+    pub path: String,
+    pub found: Vec<Found>,
+}
+#[derive(Deserialize, Clone)]
+pub struct Found {
+    pub name: String,
+    pub path: String,
+    pub apps: Vec<String>,
+    pub env_files: Vec<String>,
+    pub known: Option<String>,
+}
+/// Something that can be deleted and made again.
+#[derive(Deserialize, Clone)]
+pub struct Item {
+    pub id: String,
+    pub project: String,
+    pub name: String,
+    pub about: String,
+    pub bytes: u64,
+    pub usual: bool,
+}
+pub fn size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1024.0 / 1024.0;
+    if mb >= 1000.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }
 }
 #[derive(Deserialize, Clone, PartialEq)]
 pub struct App {
@@ -165,6 +211,9 @@ pub struct AppStatus {
     pub app: String,
     pub state: String,
     pub address: Option<String>,
+    /// Where an app of another computer is open on this one.
+    #[serde(default)]
+    pub here: Option<String>,
     pub problem: Option<String>,
 }
 impl Status {

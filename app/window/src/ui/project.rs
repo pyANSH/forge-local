@@ -1,6 +1,6 @@
 //! One project: its tabs and its environments.
 
-use super::data::{Button, Env, Info, Status, short};
+use super::data::{Button, Env, Info, Status, Step, short};
 use super::dialog::{Answers, Extra, What, choose, pick, pre, row};
 use super::pages::{a_card, doing, header, problem, problem_with, scroll, switch};
 use super::*;
@@ -100,6 +100,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                     "seed" => "Filling the database…",
                     "share" => "Sharing…",
                     "login" => "Signing in…",
+                    "init" => "Setting up…",
                     "save" => "Saving…",
                     "restore" => "Going back…",
                     _ => "Working…",
@@ -153,7 +154,7 @@ fn overview(app: &mut App, ui: &mut egui::Ui, info: &Info, status: &Status, chos
                 ("starting", _) => ("starting", Tone::Warn),
                 _ => ("crashed", Tone::Warn),
             };
-            let place = a.address.as_ref().filter(|_| app.at.computer.is_none()).map(|a| a.trim_start_matches("http://"));
+            let place = if app.at.computer.is_none() { a.address.as_deref().map(|a| a.trim_start_matches("http://")) } else { a.here.as_deref() };
             let sub = place.into_iter().chain(Some(run_of(&a.app)).filter(|r| !r.is_empty())).collect::<Vec<_>>().join(" · ");
             row(ui, i, Some(dot), &a.app, &[(&a.state, tone)], &sub, |ui| {
                 if button(ui, "Logs", Kind::Secondary, Size::Sm).clicked() {
@@ -171,6 +172,14 @@ fn overview(app: &mut App, ui: &mut egui::Ui, info: &Info, status: &Status, chos
                 }
                 ui.add_space(8.0);
             }
+        }
+        if app.at.computer.is_some() && status.apps.iter().any(|a| a.here.is_some()) {
+            ui.add_space(4.0);
+            ui.label(rt("Open on this computer at these addresses. Only this computer can open them.", Type::Caption, tok().text2));
+            if button(ui, "Close them here", Kind::Secondary, Size::Sm).clicked() {
+                app.change("close_here", json!({"project": info.project}), "Closed here until you press Open. The project keeps running.");
+            }
+            ui.add_space(6.0);
         }
         // A group runs without the others.
         for (i, a) in info.apps.iter().filter(|a| !status.apps.iter().any(|s| s.app == a.app)).enumerate() {
@@ -343,7 +352,7 @@ fn agent(app: &mut App, project: &str, env: Option<&str>, error: Option<&str>) {
         let first = choices[0].0.clone();
         link.then(move |app| {
             app.dialog = Some(
-                Dialog::new(if fix { "Let an agent fix it" } else { "Let an agent set up the buttons" }, "Go", move |app, a| {
+                Dialog::new(if fix { "Let an agent fix it" } else { "Let an agent set it up" }, "Go", move |app, a| {
                     app.away(move |link, computer| {
                         let mut args = args;
                         (args["with"], args["note"]) = (json!(a.get("with")), json!(a.get("note")));
@@ -727,7 +736,7 @@ fn sharing(app: &mut App, ui: &mut egui::Ui, info: &Info, status: &Status) {
             }
         });
     }
-    a_card(ui, "Share an app", "With your own Tailscale devices, or with anyone through a link that ends on its own.", |ui| {
+    a_card(ui, "Share an app", "With every device in your own Tailscale network, paired or not, or with others through a link that asks for a passcode and ends on its own.", |ui| {
         for (i, a) in status.apps.iter().filter(|a| a.address.is_some()).enumerate() {
             row(ui, i, Some(if a.state == "running" { "running" } else { "crashed" }), &a.app, &[], "", |ui| {
                 if button_icon(ui, icon_globe, "Share", Kind::Secondary, Size::Sm).clicked() {
@@ -750,10 +759,66 @@ fn share(app: &mut App, project: &str, name: &str, status: &Status) {
             app.dialog = Some(Dialog::say("Shared", "Close", Extra::Links(links)));
         });
     })
-    .field("how", "With", list(&[("tailscale", "My Tailscale devices"), ("public", "Anyone who has the link (Cloudflare)")]), "tailscale")
+    .field("how", "With", list(&[("tailscale", "All devices in my Tailscale network"), ("public", "Anyone with the link and passcode (Cloudflare)")]), "tailscale")
     .field("minutes", "A public link ends after", list(&[("60", "1 hour"), ("240", "4 hours"), ("1440", "1 day")]), "60");
     for o in &others {
         d = d.field(&format!("with {o}"), format!("It needs {o} too"), What::Check, "yes");
+    }
+    app.dialog = Some(d);
+}
+
+/// What a fresh clone needs. It runs by itself; here a person sees and changes it.
+fn set_up(app: &mut App, ui: &mut egui::Ui, info: &Info, steps: &[Step]) {
+    a_card(ui, "After a fresh clone", "Steps that run by themselves before a start, when what they make is missing. Packages are installed anyway.", |ui| {
+        for (i, s) in steps.iter().enumerate() {
+            let makes = if s.makes.is_empty() { String::new() } else { format!(" · makes {}", s.makes.join(", ")) };
+            let state = if s.due { ("Runs at the next start", Tone::Warn) } else { ("Done", Tone::Ok) };
+            row(ui, i, None, &s.name, &[state], &format!("{} in {}{makes}", s.command, s.app), |ui| {
+                if button(ui, "Edit", Kind::Ghost, Size::Sm).clicked() {
+                    step_dialog(app, info, s, true);
+                }
+            });
+        }
+        if steps.is_empty() {
+            ui.label(rt("None. When a fresh clone needs more than its packages, such as generated code, an agent can work out the steps.", Type::Body, tok().text2));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let env = info.envs.iter().find(|e| !e.protected);
+            if button(ui, "Let an agent work it out", if steps.is_empty() { Kind::Primary } else { Kind::Secondary }, Size::Md).clicked() {
+                agent(app, &info.project, env.map(|e| e.env.as_str()), None);
+            }
+            if button_icon(ui, icon_plus, "New step", Kind::Ghost, Size::Md).clicked() {
+                step_dialog(app, info, &Step { app: info.apps.first().map(|a| a.app.clone()).unwrap_or_default(), ..Default::default() }, false);
+            }
+            if let Some(e) = env.filter(|_| !steps.is_empty() && !app.busy(&info.project))
+                && button_icon(ui, icon_restart, "Run them all now", Kind::Ghost, Size::Md).on_hover_text(format!("Starts the project in {}", e.env)).clicked()
+            {
+                app.press(&info.project, "init", json!({"env": e.env}), false);
+            }
+        });
+    });
+}
+
+fn step_dialog(app: &mut App, info: &Info, s: &Step, old: bool) {
+    let (project, was) = (info.project.clone(), s.name.clone());
+    let gone = json!({"project": project, "name": was});
+    let list = |text: String| text.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect::<Vec<_>>();
+    let save = move |app: &mut App, a: Answers| {
+        let step = json!({"name": a.get("name"), "app": a.get("app"), "command": a.get("command"), "makes": list(a.get("makes")), "from": list(a.get("from"))});
+        app.change("step_set", json!({"project": project, "step": step, "instead_of": old.then_some(was)}), "Saved");
+    };
+    let text = if s.agent { "An agent wrote this step, so it runs without your secrets. When you save it here it becomes yours and gets them." } else { "It runs once before a start, in the app's folder, with the app's packages." };
+    let pick = info.apps.iter().map(|a| (a.app.clone(), a.app.clone())).collect();
+    let mut d = Dialog::new(if old { format!("Edit {}", s.name) } else { "New step".into() }, "Save", save)
+        .text(text)
+        .field("name", "Name", What::Text, &s.name).needed()
+        .field("app", "In", What::Pick(pick), &s.app)
+        .field("command", "Command, for example npm run generate", What::Text, &s.command).needed()
+        .field("makes", "Folders and files it makes, with commas between them", What::Text, &s.makes.join(", "))
+        .field("from", "Files it reads: it runs again when they change (optional)", What::Text, &s.from.join(", "));
+    if old {
+        d = d.extra(Extra::Instead("Delete this step", Box::new(move |app, _| app.change("step_remove", gone, "Deleted"))));
     }
     app.dialog = Some(d);
 }
@@ -772,6 +837,16 @@ fn about(app: &mut App, ui: &mut egui::Ui, info: &Info) {
             app.work(&info.project, "add", json!({"path": info.folder, "name": info.project, "apps": apps}), |app, _| app.link.toast("Up to date", true));
         }
     });
+    if let Some(steps) = &info.init {
+        set_up(app, ui, info, steps);
+        a_card(ui, "", "", |ui| {
+            row(ui, 0, None, "Free disk space", &[], "Deletes packages, build output and caches. The next start brings them back.", |ui| {
+                if !app.busy(&info.project) && button(ui, "Clean up", Kind::Secondary, Size::Sm).clicked() {
+                    pages::clean(app, Some(&info.project));
+                }
+            });
+        });
+    }
     a_card(ui, "", "", |ui| {
         row(ui, 0, None, "Remove from Forge", &[], "Forge forgets the project and its variables. The folder and its code stay where they are.", |ui| {
             if button(ui, "Remove", Kind::DangerSoft, Size::Sm).clicked() {

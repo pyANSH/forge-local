@@ -23,6 +23,13 @@ pub struct State {
     pub devices: BTreeMap<String, Device>,
     /// Computers that this one controls, by public key.
     pub computers: BTreeMap<String, Computer>,
+    /// Ports that a project of this computer is about to use, and until when nothing else may take them here.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept_free: BTreeMap<u16, u64>,
+    /// How the volumes begin that removed projects and environments left behind. Only these are offered for cleaning up:
+    /// any other may belong to another Forge on the same Docker.
+    #[serde(default)]
+    pub former: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -50,6 +57,32 @@ pub struct Device {
 pub struct Computer {
     pub name: String,
     pub addresses: Vec<String>,
+    /// Its projects whose apps are open on this device, so they open again after a restart.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub open: BTreeMap<String, Vec<Way>>,
+    /// What runs there is open here too, under the same numbers, without asking.
+    #[serde(default = "yes")]
+    pub sync: bool,
+    /// Projects that are open here only because of that, for as long as they run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub synced: BTreeMap<String, Vec<Way>>,
+    /// Projects the user closed here. They stay closed until they are opened again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub closed: BTreeSet<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// From a port of this device to an app of another computer.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Way {
+    pub app: Option<String>,
+    /// The app's own number, used here as well.
+    pub inside: u16,
+    /// Its number on that computer.
+    pub outside: u16,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -73,6 +106,53 @@ pub struct Project {
     /// What the last start was asked for, so a restart and a share keep to it.
     #[serde(default)]
     pub now: Choice,
+    /// What a fresh clone needs before its apps can start, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub init: Vec<Step>,
+    /// The steps that were done, by name, and what they were done for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub done: BTreeMap<String, String>,
+}
+
+/// One set-up step: it makes what git doesn't bring, such as generated code. It runs by itself before the apps start,
+/// when it never ran, when something it makes is gone or when something it reads has changed. Also in `forge.toml`.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Step {
+    pub name: String,
+    /// The app whose code, packages and variables it uses.
+    pub app: String,
+    pub command: String,
+    /// Files and folders it makes, relative to the app. They count as safe to clean up when git ignores them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub makes: Vec<String>,
+    /// Files it reads, relative to the app.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<String>,
+    /// Not written by the person at this computer, so it runs without their secrets.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
+}
+
+impl Step {
+    pub fn check(&self, apps: &BTreeMap<String, App>) -> Result<()> {
+        let name = &self.name;
+        if name.trim() != name || name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
+            bail!("step name \"{name}\": 1 to 60 characters on one line");
+        }
+        let app = apps.get(&self.app).with_context(|| format!("\"{name}\": there is no app \"{}\". Known: {}", self.app, list(apps.keys())))?;
+        if self.command.trim().is_empty() {
+            bail!("\"{name}\" needs a command");
+        }
+        let plain = |p: &String| !p.is_empty() && !p.contains('\\') && Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        if let Some(bad) = self.makes.iter().chain(&self.from).find(|p| !plain(p)) {
+            bail!("\"{name}\": {bad} has to be a file or folder inside the app");
+        }
+        if let Some(bad) = self.makes.iter().find(|m| app.packages.as_ref().is_some_and(|p| Path::new(m).starts_with(p))) {
+            bail!("\"{name}\": leave {bad} out. Steps run again by themselves after packages were installed.");
+        }
+        Ok(())
+    }
 }
 
 /// Which apps to start and how, when it isn't all of them in their usual way.
@@ -405,6 +485,16 @@ pub fn lock_named(dir: &Path, project: &str) -> Result<File> {
     Ok(file)
 }
 
+/// Tells paired devices that wait for it that something started or stopped.
+pub fn changed(dir: &Path) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    std::fs::write(dir.join("changed"), now.to_string()).ok();
+}
+
+pub fn last_change(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("changed")).unwrap_or_default()
+}
+
 fn read(dir: &Path) -> Result<State> {
     match std::fs::read(dir.join("state.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes).context("state.json is damaged"),
@@ -413,9 +503,46 @@ fn read(dir: &Path) -> Result<State> {
     }
 }
 
+impl State {
+    pub fn remove_project(&mut self, name: &str) -> Option<Project> {
+        let p = self.projects.remove(name)?;
+        self.former.extend(p.apps.keys().map(|a| format!("fg-packages-{name}-{a}")));
+        self.former.extend(p.envs.values().flat_map(|e| ["data", "save"].map(|k| format!("fg-{k}-{name}-{}-", e.id))));
+        Some(p)
+    }
+
+    pub fn remove_env(&mut self, project: &str, env: &str) -> Option<Env> {
+        let e = self.projects.get_mut(project)?.envs.remove(env)?;
+        self.former.extend(["data", "save"].map(|k| format!("fg-{k}-{project}-{}-", e.id)));
+        Some(e)
+    }
+
+    /// Whether a removed project or environment of this Forge left the volume. A name that ends in "-" is a beginning.
+    pub fn left(&self, volume: &str) -> bool {
+        self.former.iter().any(|f| if f.ends_with('-') { volume.starts_with(f.as_str()) } else { volume == f })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_this_forge_left_is_left_over() {
+        let mut s = State::default();
+        let mut p: Project = serde_json::from_value(serde_json::json!({"root": "/shop", "place": "", "apps": {"web": {"dir": ".", "run": "npm start"}}, "envs": {}})).unwrap();
+        for (name, id) in [("local", "aa"), ("demo", "bb")] {
+            p.envs.insert(name.into(), Env { id: id.into(), ..Default::default() });
+        }
+        s.projects.insert("shop".into(), p);
+        assert!(!s.left("fg-packages-shop-web") && !s.left("fg-data-shop-bb-postgres"));
+        s.remove_env("shop", "demo");
+        assert!(s.left("fg-data-shop-bb-postgres") && !s.left("fg-data-shop-aa-postgres"));
+        s.remove_project("shop");
+        assert!(s.left("fg-packages-shop-web") && s.left("fg-save-shop-aa-1") && s.projects.is_empty());
+        assert!(!s.left("fg-packages-shop-web-2") && !s.left("fg-packages-other-web") && !s.left("fg-data-other-cc-postgres"));
+    }
+
 
     #[test]
     fn names_that_would_steer_docker_are_refused() {
@@ -430,5 +557,22 @@ mod tests {
         assert_eq!(slug("Acme API (v2)"), "acme-api-v2");
         assert!(check_name("project", &slug("Acme API (v2)")).is_ok());
         assert!(check_name("project", "-x").is_err());
+    }
+
+    #[test]
+    fn a_step_stays_inside_its_app() {
+        let apps: BTreeMap<String, App> = [("api".to_string(), App { packages: Some("node_modules".into()), ..Default::default() })].into();
+        let step = |makes: &str| Step { name: "Make".into(), app: "api".into(), command: "true".into(), makes: vec![makes.into()], ..Default::default() };
+        assert!(step("src/gen").check(&apps).is_ok());
+        for bad in ["../web", "/etc", "", ".", "node_modules/.prisma", "a\\b"] {
+            assert!(step(bad).check(&apps).is_err(), "{bad}");
+        }
+        assert!(Step { app: "web".into(), ..step("gen") }.check(&apps).is_err());
+    }
+
+    #[test]
+    fn a_computer_from_before_is_in_step() {
+        let c: Computer = serde_json::from_str(r#"{"name":"R","addresses":[]}"#).unwrap();
+        assert!(c.sync && c.closed.is_empty());
     }
 }

@@ -104,6 +104,35 @@ fn find_addresses() -> Vec<String> {
     out
 }
 
+/// Why a paired computer doesn't answer at any of its addresses, as far as this device can tell.
+pub fn silence(addresses: &[String]) -> String {
+    // A phone can't ask its Tailscale app.
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return "it can't be reached. Is Forge open there, and are both on Tailscale or on the home Wi-Fi?".into();
+    }
+    let theirs: Vec<&str> = addresses.iter().filter_map(|a| a.split(':').next()).filter(|a| a.parse().is_ok_and(on_tailscale)).collect();
+    if theirs.is_empty() {
+        return "it doesn't answer on the home network, and Tailscale wasn't on there when you paired. Switch Tailscale on there, then open it once from here at home.".into();
+    }
+    let Ok(program) = tailscale() else {
+        return "Tailscale isn't running on this device. Open it and sign in, then try again.".into();
+    };
+    let status = text_of(program, &["status", "--json"]).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    match online(&status, &theirs) {
+        None => "it isn't in this device's Tailscale. Sign in to Tailscale with the same account on both.",
+        Some(false) => "it is offline: switched off, asleep or without internet.",
+        Some(true) => "it is online, but Forge doesn't answer there. Is Forge open on it, with device access on?",
+    }
+    .into()
+}
+
+/// None: Tailscale doesn't know it.
+fn online(status: &serde_json::Value, addresses: &[&str]) -> Option<bool> {
+    let is = |c: &serde_json::Value| c["TailscaleIPs"].as_array().is_some_and(|ips| ips.iter().any(|ip| ip.as_str().is_some_and(|ip| addresses.contains(&ip))));
+    let others = status["Peer"].as_object().into_iter().flat_map(|p| p.values());
+    others.chain([&status["Self"]]).find(|c| is(c)).map(|c| c["Online"].as_bool().unwrap_or(false))
+}
+
 /// Windows' own firewall keeps other devices out until a rule lets them in. This one covers Forge's port only, and
 /// only for the local network and Tailscale. Windows asks the user first.
 pub fn open_firewall(port: u16) -> anyhow::Result<()> {
@@ -117,6 +146,24 @@ pub fn open_firewall(port: u16) -> anyhow::Result<()> {
         anyhow::bail!("Windows didn't open the firewall for paired devices. Try again and choose Yes when it asks.");
     }
     Ok(())
+}
+
+/// The program that listens at a port of this device, as far as the system tells.
+pub fn who_has(port: u16) -> Option<String> {
+    let name = if cfg!(windows) {
+        let all = text_of("netstat", &["-ano", "-p", "TCP"])?;
+        // The word for "listening" is translated; an address of zeros at the far end means the same.
+        let id = all.lines().find_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() == 5 && f[1].ends_with(&format!(":{port}")) && f[2].ends_with(":0")).then(|| f[4].to_string())
+        })?;
+        let task = text_of("tasklist", &["/FI", &format!("PID eq {id}"), "/FO", "CSV", "/NH"])?;
+        task.trim().split(',').next()?.trim_matches('"').trim_end_matches(".exe").to_string()
+    } else {
+        text_of("lsof", &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fc"])?.lines().find_map(|l| l.strip_prefix('c').map(String::from))?
+    };
+    // These only stand in for something inside WSL or Docker, and the name would puzzle more than help.
+    Some(name).filter(|n| !n.is_empty() && !["wslrelay", "docker", "com.docker", "svchost", "System", "INFO"].iter().any(|w| n.starts_with(w)))
 }
 
 /// What this computer calls itself.
@@ -144,6 +191,8 @@ mod tests {
             assert!(!allowed(&home, ip("8.8.8.8"), ip("192.168.1.4")));
         }
         assert_eq!(hardware("A0-b1-c2-0-e4-f5").as_deref(), Some("a0:b1:c2:00:e4:f5"));
+        let status = serde_json::json!({"Self": {"TailscaleIPs": ["100.64.0.1"], "Online": true}, "Peer": {"k": {"TailscaleIPs": ["100.64.0.2", "fd7a::2"], "Online": false}}});
+        assert_eq!([online(&status, &["100.64.0.2"]), online(&status, &["100.64.0.1"]), online(&status, &["100.64.0.3"])], [Some(false), Some(true), None]);
         assert_eq!(hardware("00:00:00:00:00:00"), None);
     }
 }

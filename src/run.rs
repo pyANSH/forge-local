@@ -5,7 +5,7 @@
 //! with ports on this computer, and only on 127.0.0.1.
 
 use crate::docker::{Call, Container, Docker};
-use crate::model::{App, Choice, Env, Place, Store, list, lock_named};
+use crate::model::{App, Choice, Env, Place, Step, Store, changed, list, lock_named};
 use crate::{aws, detect, services, vault};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -68,7 +68,7 @@ fn labels(project: &str, env: &str, role: &str, part: &str) -> Vec<String> {
 }
 
 /// Limits for code that isn't ours: no extra rights, no way to gain them, no flood of processes.
-fn limits(memory: &str) -> Vec<String> {
+pub fn limits(memory: &str) -> Vec<String> {
     ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096", "--memory", memory, "--init"].map(String::from).to_vec()
 }
 
@@ -229,13 +229,31 @@ pub fn start(store: &mut Store, project: &str, env_name: &str, options: &Options
     }
     // Everything that can fail without touching the running environment comes first.
     let used = ports(&plan, &env)?;
+    crate::link::make_room(store, &used.iter().filter(|(_, visible)| **visible).map(|(port, _)| *port).collect::<Vec<_>>())?;
     if let Some(profile) = &env.aws_profile {
         aws::check(d, profile)?;
     }
     if !env.tunnels.is_empty() {
         aws::tunnel_image(d)?;
     }
-    each(plan.apps.iter().collect(), |(name, (app, _))| install(store, project, name, app, say))?;
+    let fresh = std::sync::Mutex::new(BTreeSet::new());
+    let installed = each(plan.apps.iter().collect(), |(name, (app, _))| {
+        if install(store, project, name, app, say)? {
+            fresh.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone());
+        }
+        Ok(())
+    });
+    let fresh = fresh.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !fresh.is_empty() {
+        // Set-up steps can write into the packages, and those are new.
+        store.change(|s, _| {
+            let p = s.projects.get_mut(project).context("project")?;
+            let due: Vec<String> = p.init.iter().filter(|s| fresh.contains(&s.app)).map(|s| s.name.clone()).collect();
+            p.done.retain(|name, _| !due.contains(name));
+            Ok(())
+        })?;
+    }
+    installed?;
     if let Some(old) = running.iter().find(|c| c.role == "pod" && c.env != env_name) {
         say(&format!("stopping {}", old.env));
     }
@@ -246,14 +264,21 @@ pub fn start(store: &mut Store, project: &str, env_name: &str, options: &Options
     })?;
 
     let mut notes = Vec::new();
-    if let Err(error) = bring_up(store, project, env_name, &env, &plan, &used, &mut notes, say) {
+    let mut done = BTreeMap::new();
+    let up = bring_up(store, project, env_name, &env, &plan, &used, &mut notes, &mut done, say);
+    if !done.is_empty() {
+        store.change(|s, _| Ok(s.projects.get_mut(project).map(|p| p.done.extend(done))))?;
+    }
+    if let Err(error) = up {
         clear(store, project)?;
+        changed(&store.dir);
         return Err(error);
     }
     store.change(|s, _| {
         s.projects.get_mut(project).context("project")?.last_env = Some(env_name.into());
         Ok(())
     })?;
+    changed(&store.dir);
     crate::keep::spawn(project)?;
     let mut report = status(store, project)?;
     report.notes.extend(notes);
@@ -317,8 +342,18 @@ fn ports(plan: &Plan, env: &Env) -> Result<BTreeMap<u16, bool>> {
 }
 
 fn free_port(wanted: Option<u16>, busy: &[u16]) -> Result<u16> {
-    if let Some(port) = wanted.filter(|p| !busy.contains(p) && TcpListener::bind(("127.0.0.1", *p)).is_ok()) {
-        return Ok(port);
+    if let Some(port) = wanted.filter(|p| !busy.contains(p)) {
+        // Windows lets go of a port in WSL up to a second after its container is gone.
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return Ok(port);
+            }
+            if Instant::now() > end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     loop {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
@@ -329,7 +364,7 @@ fn free_port(wanted: Option<u16>, busy: &[u16]) -> Result<u16> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bring_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan, used: &BTreeMap<u16, bool>, notes: &mut Vec<String>, say: Say) -> Result<()> {
+fn bring_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan, used: &BTreeMap<u16, bool>, notes: &mut Vec<String>, done: &mut BTreeMap<String, String>, say: Say) -> Result<()> {
     let d = &store.docker(project)?;
     let pod = pod_name(project);
     let network = format!("container:{pod}");
@@ -344,7 +379,8 @@ fn bring_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan
     for (i, (inside, visible)) in used.iter().enumerate() {
         let outside = free_port(visible.then_some(*inside), &busy)?;
         if *visible && outside != *inside {
-            notes.push(format!("port {inside} is taken on this computer, so it is {outside} instead. Anything in the browser that calls localhost:{inside} won't reach this project."));
+            let by = crate::net::who_has(*inside).map_or(String::new(), |who| format!(" by {who}"));
+            notes.push(format!("port {inside} is taken on this computer{by}, so it is {outside} instead. Anything in the browser that calls localhost:{inside} won't reach this project."));
         }
         let relay = RELAY_FIRST_PORT + i as u16;
         relays += &format!("socat TCP-LISTEN:{relay},fork,reuseaddr TCP:localhost:{inside} 2>/dev/null & ");
@@ -396,13 +432,14 @@ fn bring_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan
             d.run(&["exec", &part_name(project, "service", "aws"), "awslocal", "s3", "mb", &format!("s3://{bucket}")]).ok();
         }
     }
+    set_up(store, project, env_name, env, plan, done, say)?;
     let local_database = plan.local.iter().any(|k| services::is_database(k));
     let remote_database = plan.remote.iter().any(|k| services::is_database(k));
     each(plan.apps.iter().collect(), |(name, (app, values))| {
         if let Some(command) = app.migrate.as_ref().filter(|_| local_database && !remote_database && app.needs.iter().any(|n| services::is_database(n))) {
             plan.only_local(name)?;
             say(&format!("{name}: preparing the local database"));
-            once(store, project, name, app, values, command).with_context(|| format!("{name}: \"{command}\" failed"))?;
+            once(store, project, name, app, values, command, true).with_context(|| format!("{name}: \"{command}\" failed"))?;
         }
         start_app(store, project, env_name, name, app, values)
     })?;
@@ -412,6 +449,53 @@ fn bring_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan
         wait(Duration::from_secs(180), || listening(d, &pod, port_of(app, values)) || !is_running(d, &container));
         Ok(())
     })?;
+    Ok(())
+}
+
+/// What a step was done for: its command and what it reads.
+fn mark_of(root: &std::path::Path, app: &App, step: &Step) -> String {
+    let mut hasher = DefaultHasher::new();
+    (&step.command, &app.image).hash(&mut hasher);
+    for file in &step.from {
+        (file, std::fs::read(root.join(&app.dir).join(file)).ok()).hash(&mut hasher);
+    }
+    format!("{:x}", hasher.finish())
+}
+
+/// Whether a set-up step runs before the next start.
+pub fn is_due(p: &crate::model::Project, step: &Step) -> bool {
+    let Some(app) = p.apps.get(&step.app) else { return false };
+    p.done.get(&step.name) != Some(&mark_of(&p.root, app, step)) || step.makes.iter().any(|m| !p.root.join(&app.dir).join(m).exists())
+}
+
+/// Does what a fresh clone needs, one step after the other. Local databases run already.
+fn set_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan, done: &mut BTreeMap<String, String>, say: Say) -> Result<()> {
+    let p = store.project(project)?;
+    for step in p.init.iter().filter(|s| plan.apps.contains_key(&s.app) && is_due(p, s)) {
+        say(&format!("set-up: {}", step.name));
+        let (app, all) = &plan.apps[&step.app];
+        let dir = p.root.join(&app.dir);
+        if detect::run_changes_database(&dir, &step.command) {
+            plan.only_local(&step.app)?;
+        }
+        let real = plan.real(env);
+        let apart = step.agent && !real.is_empty();
+        let (held, values) = if step.agent { without_secrets(store, project, env_name, &step.app, all)? } else { (Values::new(), all.clone()) };
+        once(store, project, &step.app, app, &values, &step.command, !apart).map_err(|error| {
+            let mut hint = String::new();
+            if !held.is_empty() {
+                hint += &format!("\nIt ran without your secrets ({}), because it wasn't written by you. Edit the step and save it to make it yours.", list(held.keys()));
+            }
+            if apart {
+                hint += &format!("\nIt ran apart from {}, for the same reason.", real.join(", "));
+            }
+            error.context(format!("the set-up step \"{}\" failed{hint}", step.name))
+        })?;
+        if let Some(missing) = step.makes.iter().find(|m| !dir.join(m).exists()) {
+            bail!("the set-up step \"{}\" ended well but didn't make {missing}", step.name);
+        }
+        done.insert(step.name.clone(), mark_of(&p.root, &p.apps[&step.app], step));
+    }
     Ok(())
 }
 
@@ -513,10 +597,10 @@ fn packages_volume(project: &str, app: &str) -> String {
 }
 
 /// Packages run their own code while installing, so this container gets none of the environment's values and isn't
-/// on the project's network.
-fn install(store: &Store, project: &str, name: &str, app: &App, say: Say) -> Result<()> {
+/// on the project's network. Answers whether they were installed now.
+fn install(store: &Store, project: &str, name: &str, app: &App, say: Say) -> Result<bool> {
     let d = &store.docker(project)?;
-    let (Some(command), Some(packages)) = (&app.install, &app.packages) else { return Ok(()) };
+    let (Some(command), Some(packages)) = (&app.install, &app.packages) else { return Ok(false) };
     let base = store.project(project)?.root.join(app.base.as_deref().unwrap_or(&app.dir));
     let mounts = workspace(store, project, name, app)?;
     let mut hasher = DefaultHasher::new();
@@ -529,7 +613,7 @@ fn install(store: &Store, project: &str, name: &str, app: &App, say: Say) -> Res
     let own = d.user(&store.dir).map_or(String::new(), |u| format!("chown {u} /v; "));
     let check = format!("{own}test -f /v/{mark}");
     if d.run(&["run", "--rm", "--mount", &format!("type=volume,source={volume},target=/v"), "--entrypoint", "sh", RELAY_IMAGE, "-c", &check]).is_ok() {
-        return Ok(());
+        return Ok(false);
     }
     say(&format!("{name}: installing packages (only when they change)"));
     // One that was cut off may still be there.
@@ -549,17 +633,20 @@ fn install(store: &Store, project: &str, name: &str, app: &App, say: Say) -> Res
         let errors: Vec<&str> = text.lines().filter(|l| l.to_lowercase().contains("err") && l.trim() != "npm error").take(12).collect();
         bail!("{name}: installing packages failed.\n{}", if errors.is_empty() { last_lines(&text, 15) } else { errors.join("\n") });
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Runs one command with an app's code, values and network, and waits for it.
-fn once(store: &Store, project: &str, name: &str, app: &App, values: &Values, command: &str) -> Result<String> {
+/// `inside`: in the project's own network, where its databases and everything it is connected to are.
+fn once(store: &Store, project: &str, name: &str, app: &App, values: &Values, command: &str, inside: bool) -> Result<String> {
     let d = &store.docker(project)?;
-    let mut args: Vec<String> = ["run", "--rm", "--name", &part_name(project, "once", name), "--network", &format!("container:{}", pod_name(project))].map(String::from).to_vec();
+    let mut args: Vec<String> = ["run", "--rm", "--name", &part_name(project, "once", name)].map(String::from).to_vec();
     args.extend(labels(project, "", "once", name));
     args.extend(limits(app.memory.as_deref().unwrap_or("4g")));
     args.extend(workspace(store, project, name, app)?);
-    args.extend(["--mount".into(), format!("type=volume,source={}-aws,target=/aws,readonly", pod_name(project))]);
+    if inside {
+        args.extend(["--network".into(), format!("container:{}", pod_name(project)), "--mount".into(), format!("type=volume,source={}-aws,target=/aws,readonly", pod_name(project))]);
+    }
     args.extend(values.keys().flat_map(|k| ["-e".to_string(), k.clone()]));
     args.extend([app.image.clone(), "sh".into(), "-c".into(), format!("{{ {command}\n}} 2>&1 || {{ echo \"(ended with an error)\"; exit 1; }}")]);
     let out = d.output("docker", &args, &Call { env: Some(values), ..Default::default() })?;
@@ -638,7 +725,9 @@ fn clear(store: &mut Store, project: &str) -> Result<()> {
 pub fn stop(store: &mut Store, project: &str) -> Result<()> {
     store.project(project)?;
     let _busy = lock_named(&store.dir, project)?;
-    clear(store, project)
+    let end = clear(store, project);
+    changed(&store.dir);
+    end
 }
 
 /// Port inside the pod to port on this computer.
@@ -787,10 +876,10 @@ pub fn seed(store: &mut Store, project: &str, confirmed: bool) -> Result<String>
     plan.only_local(&seed.app)?;
     let (app, values) = plan.apps.get(&seed.app).with_context(|| format!("no app \"{}\"", seed.app))?;
     if !seed.agent {
-        return once(store, project, &seed.app, app, values, &seed.command);
+        return once(store, project, &seed.app, app, values, &seed.command, true);
     }
     let (held, values) = without_secrets(store, project, &env_name, &seed.app, values)?;
-    once(store, project, &seed.app, app, &values, &seed.command).map_err(|error| {
+    once(store, project, &seed.app, app, &values, &seed.command, true).map_err(|error| {
         let hint = if held.is_empty() { String::new() } else { format!("\nA seed written by an agent runs without your secrets ({}). If it needs them, a person can save it: forge seed {project} {env_name} --app {} --command \"…\"", list(held.keys()), seed.app) };
         error.context(format!("the seed failed{hint}"))
     })
@@ -927,7 +1016,7 @@ pub fn stop_tasks(store: &Store, project: &str) -> Result<()> {
     d.remove(&names)
 }
 
-fn volumes(d: &Docker, prefix: &str) -> Result<Vec<String>> {
+pub fn volumes(d: &Docker, prefix: &str) -> Result<Vec<String>> {
     Ok(d.run(&["volume", "ls", "-q", "--filter", &format!("name={prefix}")])?.lines().filter(|v| v.starts_with(prefix)).map(String::from).collect())
 }
 

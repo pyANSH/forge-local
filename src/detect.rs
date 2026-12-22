@@ -1,7 +1,7 @@
 //! Looks at a folder and works out which apps are in it, how to run them and which services they need.
 
 use crate::envfile;
-use crate::model::{App, Button, slug};
+use crate::model::{App, Button, Step, slug};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,11 +16,14 @@ struct Recipe {
     apps: BTreeMap<String, App>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     buttons: BTreeMap<String, Button>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    init: Vec<Step>,
 }
 
 pub struct Found {
     pub apps: BTreeMap<String, App>,
     pub buttons: BTreeMap<String, Button>,
+    pub init: Vec<Step>,
     /// Second checkouts of a repository (git worktrees). Not added on their own.
     pub copies: BTreeMap<String, App>,
 }
@@ -30,16 +33,18 @@ pub fn project(root: &Path) -> Result<Found> {
         let mut recipe: Recipe = toml::from_str(&text).context("forge.toml")?;
         // It can come from anyone, whatever it says about itself.
         recipe.buttons.values_mut().for_each(|b| b.agent = true);
-        return Ok(Found { apps: recipe.apps, buttons: recipe.buttons, copies: BTreeMap::new() });
+        recipe.init.iter_mut().for_each(|s| s.agent = true);
+        return Ok(Found { apps: recipe.apps, buttons: recipe.buttons, init: recipe.init, copies: BTreeMap::new() });
     }
-    let mut found = Found { apps: BTreeMap::new(), buttons: BTreeMap::new(), copies: BTreeMap::new() };
+    let mut found = Found { apps: BTreeMap::new(), buttons: BTreeMap::new(), init: vec![], copies: BTreeMap::new() };
     walk(root, root, 0, &mut found)?;
     Ok(found)
 }
 
-pub fn recipe_text(apps: &BTreeMap<String, App>, buttons: &BTreeMap<String, Button>) -> Result<String> {
+pub fn recipe_text(apps: &BTreeMap<String, App>, buttons: &BTreeMap<String, Button>, init: &[Step]) -> Result<String> {
+    let init = init.iter().map(|s| Step { agent: false, ..s.clone() }).collect();
     let buttons = buttons.iter().map(|(n, b)| (n.clone(), Button { agent: false, ..b.clone() })).collect();
-    Ok(format!("# How Forge runs this project. No secrets belong here.\n\n{}", toml::to_string_pretty(&Recipe { apps: apps.clone(), buttons })?))
+    Ok(format!("# How Forge runs this project. No secrets belong here.\n\n{}", toml::to_string_pretty(&Recipe { apps: apps.clone(), buttons, init })?))
 }
 
 fn walk(root: &Path, dir: &Path, depth: usize, found: &mut Found) -> Result<()> {
@@ -372,13 +377,14 @@ mod tests {
     fn a_recipe_survives_a_round_trip() {
         let mut apps = BTreeMap::new();
         apps.insert("api".to_string(), App { dir: "api".into(), image: "node:24".into(), run: "npm run dev".into(), port: 3000, needs: vec!["redis".into()], ..Default::default() });
-        let back: Recipe = toml::from_str(&recipe_text(&apps, &BTreeMap::new()).unwrap()).unwrap();
+        let back: Recipe = toml::from_str(&recipe_text(&apps, &BTreeMap::new(), &[]).unwrap()).unwrap();
         assert_eq!(back.apps, apps);
         let buttons: BTreeMap<String, Button> = [
             ("Only the API".to_string(), Button { start: vec!["api".into()], commands: [("api".to_string(), "npm start".to_string())].into(), agent: true, ..Default::default() }),
             ("Build".to_string(), Button { app: Some("api".into()), command: Some("npm run build".into()), ..Default::default() }),
         ].into();
-        let text = recipe_text(&apps, &buttons).unwrap();
+        let init = vec![Step { name: "Make the client".into(), app: "api".into(), command: "npm run gen".into(), makes: vec!["src/gen".into()], agent: true, ..Default::default() }];
+        let text = recipe_text(&apps, &buttons, &init).unwrap();
         assert!(!text.contains("agent"), "who wrote a button is no business of the recipe: {text}");
         let back: Recipe = toml::from_str(&text).unwrap();
         assert!(back.buttons["Only the API"].commands["api"] == "npm start" && back.buttons["Build"] == buttons["Build"]);

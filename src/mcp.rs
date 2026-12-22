@@ -2,7 +2,7 @@
 //! Agents see variable names only, and can't start protected environments.
 
 use crate::docker::Docker;
-use crate::model::{App, Button, Env, Seed, Store, check_name, list, slug};
+use crate::model::{App, Button, Env, Seed, Step, Store, check_name, list, slug};
 use crate::run::{self, Options};
 use crate::{detect, helper, share};
 use anyhow::{Context, Result, bail};
@@ -32,12 +32,20 @@ fn tools() -> Value {
             "port": {"type": "integer", "description": "Port it listens on"}, "fixed_port": {"type": "boolean", "description": "It ignores the PORT variable"},
             "needs": {"type": "array", "items": {"type": "string"}, "description": "Services such as postgres, redis, mysql, mongo, mail, opensearch, aws"}, "memory": text("Such as 4g"), "image": text("Docker image, such as node:24-bookworm-slim"),
         }), &["project", "app"]),
+        tool("set_init", "Say what a fresh clone needs before its apps can start, beyond installing packages: generated code, a build of a shared package, a file made from a template. Forge runs the steps in this order before a start, when they never ran, when something they make is gone (after a clean-up) or when something they read has changed. The list replaces the steps you gave before. Not for migrations and seeds: `set_app` and `seed` do those. Not for secrets.", json!({
+            "project": text("Project"), "steps": {"type": "array", "items": {"type": "object", "required": ["name", "app", "command"], "properties": {
+                "name": text("What it does, short: Generate the API client"), "app": text("App whose code and packages it uses"), "command": text("Shell command that ends by itself and can run again without harm. It runs in the app's folder, without the user's own secrets"),
+                "makes": {"type": "array", "items": {"type": "string"}, "description": "Files and folders it makes, relative to the app. Leave node_modules out"},
+                "from": {"type": "array", "items": {"type": "string"}, "description": "Files it reads, relative to the app, for example a schema"},
+            }}},
+        }), &["project", "steps"]),
+        tool("run_init", "Run all set-up steps again and start the project, to check that they work.", json!({"project": text("Project"), "environment": text("Environment; the last one used when left out")}), &["project"]),
         tool("start", "Start a project in an environment, or switch to it. Returns addresses, or the error that matters. It keeps running after you finish: don't watch it.", json!({"project": text("Project"), "environment": text("Environment; the last one used when left out"), "apps": {"type": "array", "items": {"type": "string"}, "description": "Only these apps"}, "restart": {"type": "boolean"}}), &["project"]),
         tool("stop", "Stop a project. Local data stays.", json!({"project": text("Project")}), &["project"]),
         tool("status", "What is running and where.", json!({"project": text("Project")}), &["project"]),
         tool("logs", "Recent output of an app or service. By default only errors.", json!({"project": text("Project"), "part": text("App or service"), "all": {"type": "boolean"}, "lines": {"type": "integer"}}), &["project", "part"]),
         tool("seed", "Fill the running environment's local database. Give `app` and `command` once; later calls replay it. It runs without the user's own secrets, and never on a remote database.", json!({"project": text("Project"), "app": text("App whose code and variables the command uses"), "command": text("Shell command, for example: npm run seed")}), &["project"]),
-        tool("share", "Give the user a link to a running app: `tailscale` for their own devices, `public` for anyone, until it expires. Only when the user asked to share.", json!({"project": text("Project"), "app": text("App"), "how": {"type": "string", "enum": ["tailscale", "public"]}, "with": {"type": "array", "items": {"type": "string"}, "description": "Other apps this one calls from the browser, such as its API"}, "minutes": {"type": "integer"}}), &["project", "app", "how"]),
+        tool("share", "Give the user a link to a running app: `tailscale` for their own devices, `public` for anyone who has the link and its passcode, until it expires. Tell the user both. Only when the user asked to share.", json!({"project": text("Project"), "app": text("App"), "how": {"type": "string", "enum": ["tailscale", "public"]}, "with": {"type": "array", "items": {"type": "string"}, "description": "Other apps this one calls from the browser, such as its API"}, "minutes": {"type": "integer"}}), &["project", "app", "how"]),
         tool("stop_sharing", "Close every link of a project.", json!({"project": text("Project")}), &["project"]),
     ])
 }
@@ -81,6 +89,7 @@ fn run_tool(name: &str, a: &Value) -> Result<String> {
             serde_json::to_string(&json!({
                 "apps": p.apps.iter().map(|(n, a)| json!({"app": n, "folder": a.dir, "start_command": a.run, "port": a.port, "needs": a.needs, "scripts": detect::scripts(&p.root, a)})).collect::<Vec<_>>(),
                 "buttons": p.buttons,
+                "init": p.init,
             }))?
         }
         "set_button" => {
@@ -89,6 +98,20 @@ fn run_tool(name: &str, a: &Value) -> Result<String> {
             let button = Button { about: of("about").unwrap_or_default(), start: names("start"), commands, app: of("app"), command: of("command"), agent: true };
             set_button(&mut store, get("project")?, get("name")?, button, None)?;
             "saved, the user sees it now".into()
+        }
+        "set_init" => {
+            let mut steps: Vec<Step> = serde_json::from_value(a["steps"].clone()).context("steps")?;
+            steps.iter_mut().for_each(|s| s.agent = true);
+            set_init(&mut store, get("project")?, steps)?;
+            "saved, they run before the next start. Check them with run_init".into()
+        }
+        "run_init" => {
+            let project = get("project")?;
+            let env = match a["environment"].as_str() {
+                Some(env) => env.to_string(),
+                None => run::current(&store, project).or_else(|_| default_env(&store, project))?,
+            };
+            serde_json::to_string(&run_init(&mut store, project, &env, false, &quiet)?)?
         }
         "remove_button" => {
             remove_button(&mut store, get("project")?, get("name")?, true)?;
@@ -216,10 +239,17 @@ pub fn add_project(store: &mut Store, path: &std::path::Path, name: Option<&str>
                 existing.buttons.entry(name).or_insert(button);
             }
             existing.buttons.retain(|name, b| b.check(name, &existing.apps).is_ok());
+            for step in found.init {
+                if !existing.init.iter().any(|s| s.name == step.name) {
+                    existing.init.push(step);
+                }
+            }
+            existing.init.retain(|s| s.check(&existing.apps).is_ok());
         } else {
             let mut buttons = found.buttons;
             buttons.retain(|name, b| b.check(name, &apps).is_ok());
-            s.projects.insert(name.clone(), crate::model::Project { root, apps, envs: Default::default(), last_env: None, tailnet: vec![], buttons, now: Default::default(), place: if d == Docker::Here { String::new() } else { d.name() } });
+            let init = found.init.into_iter().filter(|s| s.check(&apps).is_ok()).collect();
+            s.projects.insert(name.clone(), crate::model::Project { root, apps, envs: Default::default(), last_env: None, tailnet: vec![], buttons, init, done: Default::default(), now: Default::default(), place: if d == Docker::Here { String::new() } else { d.name() } });
         }
         Ok(())
     })?;
@@ -305,6 +335,74 @@ pub fn remove_button(store: &mut Store, project: &str, name: &str, by_agent: boo
         p.buttons.remove(name);
         Ok(())
     })
+}
+
+/// The steps of an agent. Those a person wrote stay.
+fn set_init(store: &mut Store, project: &str, steps: Vec<Step>) -> Result<()> {
+    if steps.len() > 20 {
+        bail!("20 steps at most. Put several into one script of the project.");
+    }
+    store.change(|s, _| {
+        let p = s.projects.get_mut(project).with_context(|| format!("no project \"{project}\""))?;
+        let mut all: Vec<Step> = p.init.drain(..).filter(|s| !s.agent).collect();
+        for step in steps {
+            step.check(&p.apps)?;
+            if all.iter().any(|s| s.name == step.name) {
+                bail!("there is a step \"{}\" already. Choose another name.", step.name);
+            }
+            all.push(step);
+        }
+        p.done.retain(|name, _| all.iter().any(|s| s.name == *name));
+        p.init = all;
+        Ok(())
+    })
+}
+
+/// One step, at the place of `instead_of` or at the end.
+pub fn set_step(store: &mut Store, project: &str, step: Step, instead_of: Option<&str>) -> Result<()> {
+    store.change(|s, _| {
+        let p = s.projects.get_mut(project).with_context(|| format!("no project \"{project}\""))?;
+        step.check(&p.apps)?;
+        let old = instead_of.and_then(|old| p.init.iter().position(|s| s.name == old));
+        if let Some(other) = p.init.iter().position(|s| s.name == step.name).filter(|i| Some(*i) != old) {
+            if !(step.agent && p.init[other].agent) {
+                bail!("there is a step \"{}\" already", step.name);
+            }
+            p.init[other] = step;
+            return Ok(());
+        }
+        match old {
+            Some(i) => p.init[i] = step,
+            None if p.init.len() >= 20 => bail!("{project} has 20 steps already"),
+            None => p.init.push(step),
+        }
+        Ok(())
+    })
+}
+
+pub fn remove_step(store: &mut Store, project: &str, name: &str, by_agent: bool) -> Result<()> {
+    store.change(|s, _| {
+        let p = s.projects.get_mut(project).with_context(|| format!("no project \"{project}\""))?;
+        let i = p.init.iter().position(|s| s.name == name).with_context(|| format!("no step \"{name}\". There are: {}", list(p.init.iter().map(|s| &s.name))))?;
+        if by_agent && !p.init[i].agent {
+            bail!("the user made \"{name}\", so they have to remove it");
+        }
+        p.init.remove(i);
+        p.done.remove(name);
+        Ok(())
+    })
+}
+
+/// Does all set-up steps again and starts the project.
+pub fn run_init(store: &mut Store, project: &str, env: &str, confirmed: bool, say: run::Say) -> Result<run::Status> {
+    if store.project(project)?.init.is_empty() {
+        bail!("{project} has no set-up steps");
+    }
+    if store.env(project, env)?.protected && !confirmed {
+        bail!("{env} is protected, so a person has to do this");
+    }
+    store.change(|s, _| Ok(s.projects.get_mut(project).map(|p| p.done.clear())))?;
+    run::start(store, project, env, &Options { confirmed, restart: true, ..Default::default() }, say)
 }
 
 /// Does what a button does. Answers with what runs then, or with the end of the command's output.

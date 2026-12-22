@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use forge::model::{ALL_APPS, Button, Place, Store, Tunnel, check_name, check_variable, list};
+use forge::model::{ALL_APPS, Button, Place, Step, Store, Tunnel, check_name, check_variable, list};
 use forge::run::{self, Options, Status};
-use forge::{api, aws, detect, docker, keep, link, mcp, moving, services, share};
+use forge::{api, aws, clean, detect, docker, import, keep, link, mcp, moving, services, share};
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -19,6 +19,22 @@ enum Do {
     /// Add a project folder; its apps are detected
     Add { path: PathBuf, #[arg(long)] name: Option<String>, /// Only these apps, comma separated
         #[arg(long, value_delimiter = ',')] only: Vec<String> },
+    /// Bring projects in: a folder with one or many, or a git address to clone. Variables in .env files become environments
+    Import { what: String, /// Folder for the clone; next to your other projects when left out
+        #[arg(long)] into: Option<PathBuf>, #[arg(long)] name: Option<String>, /// Only these apps, comma separated
+        #[arg(long, value_delimiter = ',')] only: Vec<String>, /// Leave the .env files alone
+        #[arg(long)] no_variables: bool, /// All projects found in the folder, not only one
+        #[arg(long)] all: bool },
+    /// Free disk space: packages, build output and caches that can be made again. Everything else stays
+    Clean { project: Option<String>, /// Don't ask
+        #[arg(long)] yes: bool, /// Something more to delete, by its name in the list
+        #[arg(long)] also: Vec<String> },
+    /// Do all set-up steps of a project again and start it
+    Init { project: String, env: Option<String> },
+    /// Add or change a set-up step: what a fresh clone needs before its apps can start
+    Step { project: String, name: String, #[arg(long, required_unless_present = "remove")] app: Option<String>, #[arg(long, required_unless_present = "remove")] command: Option<String>, /// Files and folders it makes, comma separated
+        #[arg(long, value_delimiter = ',')] makes: Vec<String>, /// Files it reads: it runs again when they change
+        #[arg(long, value_delimiter = ',')] from: Vec<String>, #[arg(long)] remove: bool },
     /// Projects and their environments
     List,
     /// Start a project, or switch it to another environment
@@ -48,7 +64,7 @@ enum Do {
     Save { project: String, env: String, name: String },
     /// Go back to a restore point
     Restore { project: String, env: String, name: String },
-    /// Share a running app with your Tailscale devices, or with --public with anyone
+    /// Share a running app with your Tailscale devices, or with --public with anyone who has the link and its passcode
     Share { project: String, app: String, #[arg(long)] public: bool, /// Apps this one calls from the browser, such as its API
         #[arg(long, value_delimiter = ',')] with: Vec<String>, #[arg(long, default_value_t = 60)] minutes: u64 },
     /// Close every link of a project
@@ -140,6 +156,75 @@ fn work(command: Do) -> Result<()> {
             if p.envs.is_empty() {
                 println!("Next: forge env add {name} <environment name>");
             }
+        }
+        Do::Import { what, into, name, only, no_variables, all } => {
+            let path = if import::is_address(&what) { import::clone(s, &what, into.map(|i| mcp::given_path(&i.to_string_lossy())).as_deref(), &say)? } else { mcp::given_path(&what) };
+            let found = import::look_in(s, &path)?;
+            if found.is_empty() {
+                bail!("no project with an app in {}. Describe it in a {} file.", path.display(), detect::RECIPE);
+            }
+            if found.len() > 1 && !all {
+                for f in &found {
+                    println!("{}{}  {}\n  apps: {}{}", f.name, f.known.as_ref().map_or(String::new(), |_| " (in Forge already)".into()), f.path.display(), list(f.apps.iter()), if f.env_files.is_empty() { String::new() } else { format!("\n  variables: {}", f.env_files.join(", ")) });
+                }
+                bail!("{} projects are in there. Import one of these folders, or all with --all.", found.len());
+            }
+            for f in found.iter().filter(|f| found.len() == 1 || f.known.is_none()) {
+                let wish = import::Wish { name: name.as_deref().filter(|_| found.len() == 1), apps: &only, env_files: !no_variables };
+                match import::import(s, &f.path, &wish, &say) {
+                    Ok((name, _)) => println!("{name} is in Forge. Start it: forge start {name} local"),
+                    Err(error) if found.len() > 1 => eprintln!("{}: {error:#}", f.name),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Do::Clean { project, yes, also } => {
+            let items = clean::look(s, project.as_deref(), &say)?;
+            let (go, stay): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.usual || also.contains(&i.name));
+            let line = |i: &clean::Item| println!("  {:>8}  {}{}  ({})", clean::size(i.bytes), if i.project.is_empty() { String::new() } else { format!("{}: ", i.project) }, i.name, i.about);
+            if !stay.is_empty() {
+                println!("Stays, unless you name it with --also:");
+                stay.iter().for_each(line);
+            }
+            if yes && project.is_none() && !std::io::stdin().is_terminal() {
+                bail!("name the project: only a person cleans up all of them at once");
+            }
+            if go.is_empty() {
+                println!("There is nothing to clean up.");
+                return Ok(());
+            }
+            println!("Can go, {} together:", clean::size(go.iter().map(|i| i.bytes).sum()));
+            go.iter().for_each(line);
+            let sure = go.iter().any(|i| !i.usual);
+            if sure {
+                confirm("Some of it can't be made again. Type delete to go on: ", "delete")?;
+            } else if !yes {
+                confirm("Packages and builds come back at the next start. Type yes to delete them: ", "yes")?;
+            }
+            let ids: Vec<String> = go.into_iter().map(|i| i.id).collect();
+            let (freed, kept) = clean::clean(s, project.as_deref(), &ids, sure, &say)?;
+            kept.iter().for_each(|k| println!("not deleted: {k}"));
+            println!("{} freed", clean::size(freed));
+        }
+        Do::Init { project, env } => {
+            let env = env.map_or_else(|| run::current(s, &project).or_else(|_| mcp::default_env(s, &project)), Ok)?;
+            let confirmed = confirm_protected(s, &project, &env, "do this there")?;
+            show(&mcp::run_init(s, &project, &env, confirmed, &say)?)?;
+        }
+        Do::Step { project, name, app, command, makes, from, remove } => {
+            let agent = !std::io::stdin().is_terminal();
+            if remove {
+                mcp::remove_step(s, &project, &name, agent)?;
+                println!("removed");
+                return Ok(());
+            }
+            let old = s.project(&project)?.init.iter().find(|x| x.name == name).cloned();
+            if agent && old.as_ref().is_some_and(|x| !x.agent) {
+                bail!("the user made \"{name}\". Choose another name.");
+            }
+            let step = Step { name: name.clone(), app: app.unwrap_or_default(), command: command.unwrap_or_default(), makes, from, agent };
+            mcp::set_step(s, &project, step, old.map(|x| x.name).as_deref())?;
+            println!("saved. It runs before the next start.");
         }
         Do::List => {
             for (name, p) in &s.state.projects {
@@ -235,7 +320,7 @@ fn work(command: Do) -> Result<()> {
                 println!("{app}: {link}");
             }
             if public {
-                println!("Anyone with a link can open it for {minutes} minutes.");
+                println!("Send the link and the passcode. Whoever has both can open it for {minutes} minutes.");
             }
         }
         Do::Unshare { project } => {
@@ -252,13 +337,13 @@ fn work(command: Do) -> Result<()> {
             if path.exists() {
                 bail!("{} already exists", path.display());
             }
-            std::fs::write(&path, detect::recipe_text(&p.apps, &p.buttons)?)?;
+            std::fs::write(&path, detect::recipe_text(&p.apps, &p.buttons, &p.init)?)?;
             println!("wrote {}", path.display());
         }
         Do::Remove { project } => {
             confirm(&format!("Forge will forget {project} and delete the values saved for all of its environments. Type {project} to go on: "), &project)?;
             run::stop(s, &project)?;
-            s.change(|state, _| Ok(state.projects.remove(&project)))?;
+            s.change(|state, _| Ok(state.remove_project(&project)))?;
             println!("removed");
         }
         Do::Doctor => doctor(s),
@@ -270,6 +355,8 @@ fn work(command: Do) -> Result<()> {
             if pair {
                 println!("{}", link::offer(&mut Store::open()?)?);
             }
+            link::open_again(&Store::open()?);
+            link::follow();
             eprintln!("paired devices can connect on port {}. Ctrl+C ends it.", link::port());
             loop {
                 std::thread::park();
@@ -282,7 +369,7 @@ fn work(command: Do) -> Result<()> {
             }
             let ask = |op: &str, args: &serde_json::Value| api::from_window(computer.as_deref(), op, args);
             let mut args: serde_json::Value = serde_json::from_str(&args)?;
-            if ["press", "button_set", "button_remove", "seed"].contains(&op.as_str()) && !std::io::stdin().is_terminal() {
+            if ["press", "button_set", "button_remove", "step_set", "seed"].contains(&op.as_str()) && !std::io::stdin().is_terminal() {
                 args["agent"] = true.into();
             }
             let mut answer = ask(&op, &args)?;
@@ -520,7 +607,13 @@ fn doctor(s: &Store) {
     let places = std::iter::once(docker::Docker::Here).chain(docker::distributions().into_iter().map(docker::Docker::Wsl));
     for d in places {
         match d.run(&["version", "--format", "{{.Server.Version}}"]) {
-            Ok(v) => println!("Docker ({}): {v}", d.name()),
+            Ok(v) => {
+                println!("Docker ({}): {v}", d.name());
+                // Before 28, others on the same network could reach ports that were meant for this computer only.
+                if cfg!(target_os = "linux") && v.split('.').next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n < 28) {
+                    println!("  Update Docker to 28 or newer: in older ones, others on your network can reach the apps that run here");
+                }
+            }
             Err(e) => println!("Docker ({}): {e:#}", d.name()),
         }
     }

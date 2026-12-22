@@ -110,6 +110,9 @@ pub fn projects(app: &mut App, ui: &mut egui::Ui) {
             if btn(ui, Some(icon_plus), "Add project", Kind::Primary, Size::Md, adding.is_none(), false).clicked() {
                 folders(app, String::new());
             }
+            if adding.is_none() && button(ui, "Clean up", Kind::Secondary, Size::Md).on_hover_text("Free disk space").clicked() {
+                clean(app, None);
+            }
             if running.len() > 1 && button(ui, "Stop all", Kind::Secondary, Size::Md).clicked() {
                 for p in &running {
                     app.work(&p.project, "stop", json!({}), |_, _| {});
@@ -149,7 +152,7 @@ pub fn projects(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(12.0);
         }
         if let Some(lines) = &adding {
-            doing(app, ui, "Looking for apps…", lines);
+            doing(app, ui, "Working…", lines);
         }
         if let Some(from) = older {
             a_card(ui, &format!("An older Forge is inside {from}"), "Move its projects, variables and data here, so this computer has one Forge. \"forge\" in its terminal will then be this one.", |ui| {
@@ -278,43 +281,194 @@ pub fn folders(app: &mut App, path: String) {
             let (top, now) = (path.is_empty(), here.path.clone());
             let act = move |app: &mut App, a: dialog::Answers| {
                 let chosen = a.get("path");
-                if chosen != now || top { folders(app, chosen) } else { add(app, chosen, None) }
+                if ["https://", "http://", "ssh://", "git@"].iter().any(|s| chosen.starts_with(s)) {
+                    return look_in(app, json!({"address": chosen}));
+                }
+                if chosen != now || top { folders(app, chosen) } else { look_in(app, json!({"path": chosen})) }
             };
             let title = if top { "Where is the project?" } else { "Choose the project's folder" };
-            app.dialog = Some(Dialog::new(title, if top { "Go there" } else { "Use this folder" }, act).wide().extra(Extra::Folders { parent: here.parent, folders: here.folders, top }).field("path", "Folder", What::Text, &here.path).needed());
+            app.dialog = Some(Dialog::new(title, if top { "Go there" } else { "Use this folder" }, act).wide().extra(Extra::Folders { parent: here.parent, folders: here.folders, top }).field("path", "Folder, or a git address to clone", What::Text, &here.path).needed());
         });
         Ok(())
     });
 }
 
-fn add(app: &mut App, path: String, apps: Option<Vec<String>>) {
+/// A longer request that belongs to no project's page: an error becomes a message.
+fn aside(link: &Link, computer: &Option<String>, op: &str, args: Value) -> Result<Value, String> {
+    let end = link.work(computer.clone(), "", op, args);
+    link.get().jobs.remove(&(computer.clone(), String::new()));
+    end
+}
+
+/// Looks which projects are in a folder, or clones an address first. The user chooses, then they are added.
+fn look_in(app: &mut App, what: Value) {
     app.away(move |link, computer| {
-        let end = link.work(computer.clone(), "", "add", json!({"path": path, "apps": apps}));
-        link.get().jobs.remove(&(computer, String::new()));
-        match end {
-            Ok(added) => {
-                let name = added["project"].as_str().unwrap_or_default().to_string();
-                link.then(move |app| app.open_project(&name));
-                Ok(())
+        let looked = match aside(link, &computer, "look_in", what.clone()) {
+            // A Forge from before this one is on that computer.
+            Err(e) if e.contains("unknown request") && what["path"].is_string() => {
+                let one = data::Found { name: String::new(), path: what["path"].as_str().unwrap_or_default().into(), apps: vec![], env_files: vec![], known: None };
+                link.then(move |app| add(app, vec![(one, None)], None));
+                return Ok(());
             }
-            Err(e) => {
-                let Some((names, _)) = e.split_once("apps found: ").and_then(|(_, rest)| rest.split_once(". Choose")) else { return Err(e) };
-                let names: Vec<String> = names.split(", ").map(String::from).collect();
-                link.then(move |app| {
-                    let all = names.clone();
-                    let mut d = Dialog::new("Which apps?", "Add", move |app, a| {
-                        let chosen: Vec<String> = all.into_iter().filter(|n| a.on(n)).collect();
-                        if chosen.is_empty() { app.link.toast("No app was chosen, so nothing was added.", false) } else { add(app, path, Some(chosen)) }
-                    })
-                    .text("There are many in this folder. Choose the ones you want to run.");
-                    for n in &names {
-                        d = d.field(n, n, What::Check, "");
-                    }
-                    app.dialog = Some(d);
-                });
-                Ok(())
+            other => read::<data::Looked>(other?)?,
+        };
+        let new: Vec<data::Found> = looked.found.iter().filter(|f| f.known.is_none()).cloned().collect();
+        if let ([one], []) = (&looked.found[..], &new[..]) {
+            let name = one.known.clone().unwrap_or_default();
+            link.toast(format!("{name} is in Forge already"), true);
+            link.then(move |app| app.open_project(&name));
+            return Ok(());
+        }
+        if new.is_empty() {
+            return Err(if looked.found.is_empty() { format!("No app was found in {}. An agent can describe it in a forge.toml file.", short(&looked.path)) } else { "All projects in there are in Forge already.".into() });
+        }
+        link.then(move |app| choose_projects(app, new));
+        Ok(())
+    });
+}
+
+fn choose_projects(app: &mut App, found: Vec<data::Found>) {
+    let files: Vec<String> = found.iter().flat_map(|f| f.env_files.iter().map(|e| if found.len() == 1 { e.clone() } else { format!("{}/{e}", f.name) })).collect();
+    if found.len() == 1 && files.is_empty() {
+        return add(app, found.into_iter().map(|f| (f, None)).collect(), Some(false));
+    }
+    let one = found.len() == 1;
+    let (title, text) = if one { (format!("Add {}", found[0].name), format!("Apps: {}", found[0].apps.join(", "))) } else { (format!("{} projects are in there", found.len()), "Choose the ones you want in Forge. Nothing is started.".to_string()) };
+    let all = found.clone();
+    let mut d = Dialog::new(title, "Add", move |app, a| {
+        let chosen: Vec<_> = all.into_iter().filter(|f| one || a.on(&f.path)).map(|f| (f, None)).collect();
+        if chosen.is_empty() { app.link.toast("No project was chosen, so nothing was added.", false) } else { add(app, chosen, Some(a.on("env files"))) }
+    })
+    .text(text);
+    if !one {
+        for f in &found {
+            d = d.field(&f.path, format!("{}  ({})", f.name, text::cut(&f.apps.join(", "), 60)), What::Check, "");
+        }
+    }
+    if !files.is_empty() {
+        let (some, more) = (files.iter().take(4).cloned().collect::<Vec<_>>().join(", "), files.len().saturating_sub(4));
+        d = d.field("env files", format!("Take over the variables in {some}{}", if more > 0 { format!(" and {more} more") } else { String::new() }), What::Check, "yes");
+    }
+    app.dialog = Some(d);
+}
+
+/// One after the other. `env_files`: None for a Forge that doesn't know about them.
+fn add(app: &mut App, mut projects: Vec<(data::Found, Option<Vec<String>>)>, env_files: Option<bool>) {
+    app.away(move |link, computer| {
+        let (mut last, mut added) = (String::new(), 0);
+        while !projects.is_empty() {
+            let (f, apps) = projects.remove(0);
+            let mut args = json!({"path": f.path, "apps": apps});
+            if let Some(yes) = env_files {
+                args["env_files"] = json!(yes);
+            }
+            match aside(link, &computer, if env_files.is_some() { "import" } else { "add" }, args) {
+                Ok(done) => {
+                    last = done["project"].as_str().unwrap_or_default().to_string();
+                    added += 1;
+                }
+                Err(e) => {
+                    let Some((names, _)) = e.split_once("apps found: ").and_then(|(_, rest)| rest.split_once(". Choose")) else {
+                        if projects.is_empty() && added == 0 {
+                            return Err(e);
+                        }
+                        link.toast(format!("{}: {e}", f.name), false);
+                        continue;
+                    };
+                    let names: Vec<String> = names.split(", ").map(String::from).collect();
+                    link.then(move |app| {
+                        let all = names.clone();
+                        let mut d = Dialog::new(if f.name.is_empty() { "Which apps?".into() } else { format!("Which apps of {}?", f.name) }, "Add", move |app, a| {
+                            let chosen: Vec<String> = all.into_iter().filter(|n| a.on(n)).collect();
+                            if chosen.is_empty() {
+                                app.link.toast("No app was chosen, so nothing was added.", false);
+                            } else {
+                                projects.insert(0, (f, Some(chosen)));
+                            }
+                            if !projects.is_empty() {
+                                add(app, projects, env_files);
+                            }
+                        })
+                        .text("There are many in this folder. Choose the ones you want to run.");
+                        for n in &names {
+                            d = d.field(n, n, What::Check, "");
+                        }
+                        app.dialog = Some(d);
+                    });
+                    return Ok(());
+                }
             }
         }
+        if added > 1 {
+            link.toast(format!("{added} projects were added"), true);
+        } else if added == 1 {
+            link.then(move |app| app.open_project(&last));
+        }
+        Ok(())
+    });
+}
+
+/// Shows what can be made again and deletes what the user chooses. `of`: one project, or everything.
+pub fn clean(app: &mut App, of: Option<&str>) {
+    let of = of.map(String::from);
+    app.link.toast("Measuring…", true);
+    app.away(move |link, computer| {
+        let look = aside(link, &computer, "clean_look", json!({"of": of})).map_err(|e| if e.contains("unknown request") { "Update Forge on that computer first.".to_string() } else { e })?;
+        let items: Vec<data::Item> = read(look)?;
+        if items.is_empty() {
+            link.toast("There is nothing to clean up", true);
+            return Ok(());
+        }
+        // One line for each project when it is about all of them.
+        let mut lines: Vec<(String, Vec<data::Item>)> = Vec::new();
+        for i in items {
+            let words = match (&of, i.usual) {
+                (None, true) if i.project.is_empty() => "Packages of former projects".to_string(),
+                (None, true) => i.project.clone(),
+                _ => format!("{}{}  ({})", if of.is_none() && !i.project.is_empty() { format!("{}: ", i.project) } else { String::new() }, i.name, i.about),
+            };
+            match lines.iter_mut().find(|(w, _)| *w == words) {
+                Some((_, all)) => all.push(i),
+                None => lines.push((words, vec![i])),
+            }
+        }
+        let bytes = |all: &[data::Item]| all.iter().map(|i| i.bytes).sum::<u64>();
+        lines.sort_by_key(|(_, all)| (!all[0].usual, std::cmp::Reverse(bytes(all))));
+        link.then(move |app| {
+            let total = bytes(&lines.iter().filter(|(_, all)| all[0].usual).flat_map(|(_, all)| all.clone()).collect::<Vec<_>>());
+            let known = lines.clone();
+            let mut d = Dialog::new(format!("{} can be freed", data::size(total)), "Delete", move |app, a| {
+                let chosen: Vec<data::Item> = known.into_iter().enumerate().filter(|(n, _)| a.on(&n.to_string())).flat_map(|(_, (_, all))| all).collect();
+                let ids: Vec<String> = chosen.iter().map(|i| i.id.clone()).collect();
+                if ids.is_empty() {
+                    app.link.toast("Nothing was chosen, so nothing was deleted.", false);
+                } else if chosen.iter().all(|i| i.usual) {
+                    delete(app, of, ids, None);
+                } else {
+                    app.dialog = Some(Dialog::typed("delete", "Some of it can't be made again", "Files with keys or databases, or the data of former projects, are among what you chose.", "Delete for good", move |app, word| delete(app, of, ids, Some(word))).danger());
+                }
+            })
+            .wide()
+            .text("Packages, build output and caches. They come back at the next start. Code, .env files and the databases of your projects stay.");
+            for (n, (words, all)) in lines.iter().enumerate() {
+                d = d.field(&n.to_string(), format!("{}  {words}", data::size(bytes(all))), What::Check, if all[0].usual { "yes" } else { "" });
+            }
+            app.dialog = Some(d);
+        });
+        Ok(())
+    });
+}
+
+fn delete(app: &mut App, of: Option<String>, ids: Vec<String>, confirm: Option<String>) {
+    app.link.toast("Deleting…", true);
+    app.away(move |link, computer| {
+        let end = aside(link, &computer, "clean", json!({"of": of, "ids": ids, "confirm": confirm}))?;
+        link.toast(format!("{} freed", end["freed"].as_str().unwrap_or_default()), true);
+        for kept in end["kept"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            link.toast(kept, false);
+        }
+        link.look_again();
+        Ok(())
     });
 }
 
@@ -379,7 +533,8 @@ pub fn devices(app: &mut App, ui: &mut egui::Ui) {
         }
         a_card(ui, "Other computers you control from here", "", |ui| {
             for (i, c) in computers.computers.iter().enumerate() {
-                row(ui, i, None, &c.name, &[], "", |ui| {
+                let sub = if c.sync { "What runs there opens here by itself, at the same ports" } else { "Its apps open here only when you press Open" };
+                row(ui, i, None, &c.name, &[], sub, |ui| {
                     if button(ui, "Forget", Kind::Secondary, Size::Sm).clicked() {
                         let key = c.key.clone();
                         if app.at.computer.as_ref() == Some(&key) {
@@ -387,6 +542,14 @@ pub fn devices(app: &mut App, ui: &mut egui::Ui) {
                         }
                         app.away(move |link, _| {
                             (link.ask)(None, "forget", json!({"key": key}))?;
+                            reload_computers(link);
+                            Ok(())
+                        });
+                    }
+                    if button(ui, if c.sync { "Don't sync ports" } else { "Sync ports" }, Kind::Secondary, Size::Sm).clicked() {
+                        let (key, on) = (c.key.clone(), !c.sync);
+                        app.away(move |link, _| {
+                            (link.ask)(None, "sync", json!({"key": key, "on": on}))?;
                             reload_computers(link);
                             Ok(())
                         });
@@ -422,7 +585,7 @@ fn offer(app: &App) {
         let mut code = (link.ask)(None, "offer", json!({}))?;
         let rows: Vec<String> = read(code["rows"].take())?;
         let text = code["text"].as_str().unwrap_or_default().to_string();
-        link.then(move |app| app.dialog = Some(Dialog::say("Pair a device", "Done", Extra::Code { rows, text }).text("In Forge on the phone, choose \"Scan the code\". It works once, for ten minutes. Whoever has it can control this computer.")));
+        link.then(move |app| app.dialog = Some(Dialog::say("Pair a device", "Done", Extra::Code { rows, text }).text("In Forge on the phone, choose \"Scan the code\". On another computer: Devices, \"Add a computer\", and paste the text. It works once, for ten minutes. Whoever has it can control this computer.")));
         Ok(())
     });
 }

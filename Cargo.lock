@@ -2099,7 +2099,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forge"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305 0.10.1",
@@ -2112,12 +2112,13 @@ dependencies = [
  "serde",
  "serde_json",
  "snow",
+ "socket2",
  "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
 name = "forge-app"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "auto-launch",
  "eframe",
@@ -2133,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "forge-phone"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "forge",
  "serde_json",

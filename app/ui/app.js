@@ -248,7 +248,7 @@ function homePage() {
   const shown = all.filter((p) => (list.show === "all" || p.running) && p.project.toLowerCase().includes(list.find.toLowerCase())).sort((a, b) => Boolean(b.running) - Boolean(a.running));
   return [
     title(`${all.length} ${all.length === 1 ? "project" : "projects"} · ${running.length} running`,
-      running.length > 1 && button("Stop all", quietly(async () => { await Promise.all(running.map((p) => work(p.project, "stop"))); })), button("Add project", addProject, "main", "plus")),
+      running.length > 1 && button("Stop all", quietly(async () => { await Promise.all(running.map((p) => work(p.project, "stop"))); })), button("Clean up", () => clean(null)), button("Add project", addProject, "main", "plus")),
     pick, ...problems,
     older.length > 0 && olderCard(),
     all.length > 5 && h("div", { class: "top" }, h("div", {}, pressed([["all", "All", all.length], ["running", "Running", running.length]], list.show, (v) => { list.show = v; draw(); }, "Show")),
@@ -362,7 +362,7 @@ function projectPage() {
       !doing && running && button("Restart", () => begin(running, { restart: true }), "", "restart"),
       !doing && running && button("Stop", quietly(() => work(name, "stop")), "", "stop"),
       !doing && !running && pick && button(`Start ${pick.env}`, () => begin(pick.env), "main", "play")),
-    doing && h("div", { class: "card", role: "status" }, h("h2", {}, `${{ start: "Starting", stop: "Stopping", seed: "Filling the database", press: "Running", share: "Sharing", login: "Signing in", save: "Saving", restore: "Going back" }[doing.op] ?? "Working"}…`), h("pre", {}, doing.lines.length ? doing.lines.flatMap((l) => [...linked(l), "\n"]) : "One moment"), doing.op === "press" && button("Stop this", quietly(async () => { await ask("press_stop", { project: name }); toast("Stopping it"); }), "", "stop")),
+    doing && h("div", { class: "card", role: "status" }, h("h2", {}, `${{ start: "Starting", stop: "Stopping", seed: "Filling the database", press: "Running", init: "Setting up", share: "Sharing", login: "Signing in", save: "Saving", restore: "Going back" }[doing.op] ?? "Working"}…`), h("pre", {}, doing.lines.length ? doing.lines.flatMap((l) => [...linked(l), "\n"]) : "One moment"), doing.op === "press" && button("Stop this", quietly(async () => { await ask("press_stop", { project: name }); toast("Stopping it"); }), "", "stop")),
     failed && h("div", { class: "card problem", role: "alert" }, h("h2", {}, "That didn't work"), h("pre", {}, linked(failed)), h("div", { class: "buttons" }, button("Let an agent fix it", () => toAgent(name, running ?? pick?.env, failed), "main"), button("Close", () => { delete jobs[`${at.computer}/${name}`]; draw(); }))),
     h("div", { class: "tabs" }, TABS.map(([tab, text]) => h("button", { type: "button", "aria-current": at.tab === tab ? "page" : null, "data-focus": `tab ${tab}`, onclick: () => { at.env = null; at.tab = tab; draw(); if (tab === "logs") refresh(); } }, text))),
     ...[pages[at.tab](info, status, running, pick, begin)].flat(),
@@ -424,7 +424,7 @@ function sharingTab(info, status, running) {
   const shared = status.shared ?? [];
   return [
     shared.length > 0 && h("div", { class: "card" }, h("h2", {}, "Open links"), shared.map((s) => h("div", { class: "row" }, icon("on"), h("div", { class: "grow" }, linked(s)), button("Copy", () => copy(/https?:\/\/\S+/.exec(s)?.[0] ?? s)))), h("div", { style: "margin-top:12px" }, button("Stop sharing", quietly(() => work(name, "unshare")), "bad"))),
-    h("div", { class: "card" }, h("h2", {}, "Share an app"), h("p", { class: "soft small" }, "With your own Tailscale devices, or with anyone through a link that ends on its own."),
+    h("div", { class: "card" }, h("h2", {}, "Share an app"), h("p", { class: "soft small" }, "With every device in your own Tailscale network, paired or not, or with others through a link that asks for a passcode and ends on its own."),
       status.apps.filter((a) => a.address).map((a) => h("div", { class: "row" }, icon(a.state === "running" ? "on" : "wrong"), h("div", { class: "grow name" }, a.app), button("Share", () => share(name, a.app, status.apps), "", "share")))),
   ];
 }
@@ -435,6 +435,10 @@ function aboutTab(info) {
     h("div", { class: "card" }, h("h2", {}, "Folder"), h("p", { class: "mono", style: "margin:8px 0 14px;overflow-wrap:anywhere" }, info.folder),
       info.apps.map((a) => h("div", { class: "row" }, h("div", { class: "grow" }, h("div", { class: "name" }, a.app), h("div", { class: "state" }, h("code", {}, a.run), a.needs.length ? ` · needs ${a.needs.join(", ")}` : "")))),
       h("div", { style: "margin-top:12px" }, button("Look for apps again", quietly(async () => { await work(name, "add", { path: info.folder, name, apps: info.apps.map((a) => a.app) }); toast("Up to date"); }), "", "restart"))),
+    info.init && h("div", { class: "card" }, h("h2", {}, "After a fresh clone"), h("p", { class: "soft small" }, "Steps that run by themselves before a start, when what they make is missing. Packages are installed anyway."),
+      info.init.map((s) => h("div", { class: "row" }, h("div", { class: "grow" }, h("div", { class: "name" }, s.name), h("div", { class: "state" }, h("code", {}, s.command), ` in ${s.app}`)), badge(s.due ? "Runs at the next start" : "Done", s.due ? "warn" : "on"))),
+      h("div", { class: "buttons", style: "margin-top:10px" }, button("Let an agent work it out", () => toAgent(name, info.envs.find((e) => !e.protected)?.env, null)))),
+    info.init && !busy() && h("div", { class: "card" }, h("div", { class: "row", style: "padding:0" }, h("div", { class: "grow" }, h("div", { class: "name" }, "Free disk space"), h("div", { class: "state" }, "Deletes packages, build output and caches. The next start brings them back.")), button("Clean up", () => clean(name)))),
     h("div", { class: "card" }, h("div", { class: "row", style: "padding:0" }, h("div", { class: "grow" }, h("div", { class: "name" }, "Remove from Forge"), h("div", { class: "state" }, "Forge forgets the project and its variables. The folder and its code stay where they are.")),
       button("Remove", quietly(async () => { const c = await typed(name, `Remove ${name}`, "Forge forgets the project and deletes the variables saved for all of its environments. Its folder and local data stay.", "Remove"); if (c) { await ask("remove", { project: name, ...c }); visit("home"); } }), "bad"))),
   ];
@@ -512,7 +516,7 @@ const openApp = quietly(async (project, a) => {
 const share = quietly(async (project, app, apps) => {
   const others = apps.map((a) => a.app).filter((a) => a !== app);
   const a = await dialog(`Share ${app}`, { fields: [
-    ["how", "With", [["tailscale", "My Tailscale devices"], ["public", "Anyone who has the link (Cloudflare)"]]],
+    ["how", "With", [["tailscale", "All devices in my Tailscale network"], ["public", "Anyone with the link and passcode (Cloudflare)"]]],
     ["minutes", "A public link ends after", [["60", "1 hour"], ["240", "4 hours"], ["1440", "1 day"]]],
     ...others.map((o) => [`with ${o}`, `It needs ${o} too`, "check", true]),
   ], yes: "Share" });
@@ -528,28 +532,77 @@ const addProject = quietly(async () => {
     const next = await new Promise((done) => {
       const pick = (p) => { document.querySelector("dialog")?.remove(); done({ go: p }); };
       const name = (f) => (path ? f.split(/[/\\]/).filter(Boolean).pop() : f);
-      dialog(path ? "Choose the project's folder" : "Where is the project?", { wide: true, yes: path ? "Use this folder" : "Go there", fields: [["path", "Folder", "text", at_.path]], text: h("div", { style: "max-height:44vh;overflow:auto" },
+      dialog(path ? "Choose the project's folder" : "Where is the project?", { wide: true, yes: path ? "Use this folder" : "Go there", fields: [["path", "Folder, or a git address to clone", "text", at_.path]], text: h("div", { style: "max-height:44vh;overflow:auto" },
         path && h("div", { class: "row" }, button("Up", () => pick(at_.parent ?? ""))), at_.folders.map((f) => h("div", { class: "row" }, h("button", { class: "b link", type: "button", onclick: () => pick(f) }, name(f))))) }).then((a) => done(a ? { use: a.path.trim() } : null));
     });
     if (!next) return;
     if ("go" in next) { path = next.go; continue; }
-    if (next.use !== at_.path || !path) { path = next.use; continue; }
-    try {
-      toast("Looking for apps…");
-      const added = await work("", "add", { path });
-      visit("project", { project: added.project });
-      return;
-    } catch (e) {
-      const many = /apps found: (.*)\. Choose/.exec(String(e));
-      if (!many) throw e;
-      const names = many[1].split(", ");
-      const a = await dialog("Which apps?", { text: "There are many in this folder. Choose the ones you want to run.", fields: names.map((n) => [n, n, "check"]), yes: "Add" });
-      if (!a) return;
-      const added = await work("", "add", { path, apps: names.filter((n) => a[n]) });
-      visit("project", { project: added.project });
-      return;
-    } finally { delete jobs[`${at.computer}/`]; }
+    if ((next.use !== at_.path || !path) && !/^(https?:|ssh:|git@)/.test(next.use)) { path = next.use; continue; }
+    path = next.use;
+    return add(/^(https?:|ssh:|git@)/.test(path) ? { address: path } : { path });
   }
+});
+
+/** A longer request that belongs to no project's page. */
+const aside = async (op, args) => { try { return await work("", op, args); } finally { delete jobs[`${at.computer}/`]; } };
+
+/** Looks which projects are in a folder, or clones an address first, and adds the chosen ones. */
+async function add(what) {
+  toast(what.address ? "Cloning…" : "Looking for apps…");
+  let look;
+  try { look = await aside("look_in", what); } catch (e) {
+    // A Forge from before this one is on that computer.
+    if (!what.path || !/unknown request/.test(e)) throw e;
+    look = { found: [{ name: "", path: what.path, apps: [], env_files: [] }], old: true };
+  }
+  let found = look.found.filter((f) => !f.known);
+  if (!found.length && look.found.length === 1) return visit("project", { project: look.found[0].known });
+  if (!found.length) throw look.found.length ? "All projects in there are in Forge already." : `No app was found in ${short(look.path)}. An agent can describe it in a forge.toml file.`;
+  const files = found.flatMap((f) => f.env_files.map((e) => (found.length > 1 ? `${f.name}/${e}` : e)));
+  let env_files = false;
+  if (found.length > 1 || files.length) {
+    const a = await dialog(found.length > 1 ? `${found.length} projects are in there` : `Add ${found[0].name}`, { yes: "Add", text: found.length > 1 ? "Choose the ones you want in Forge. Nothing is started." : `Apps: ${found[0].apps.join(", ")}`,
+      fields: [...(found.length > 1 ? found.map((f) => [f.path, `${f.name} (${f.apps.join(", ")})`, "check"]) : []),
+        ...(files.length ? [["env files", `Take over the variables in ${files.slice(0, 4).join(", ")}${files.length > 4 ? ` and ${files.length - 4} more` : ""}`, "check", true]] : [])] });
+    if (!a) return;
+    if (found.length > 1) found = found.filter((f) => a[f.path]);
+    env_files = Boolean(a["env files"]);
+  }
+  let last = null;
+  for (const f of found) {
+    const put = (apps) => aside(look.old ? "add" : "import", { path: f.path, apps, ...(look.old ? {} : { env_files }) });
+    try { last = await put(); } catch (e) {
+      const many = /apps found: (.*?)\. Choose/.exec(String(e));
+      if (!many) { if (found.length === 1) throw e; toast(`${f.name}: ${e}`); continue; }
+      const names = many[1].split(", ");
+      const a = await dialog(f.name ? `Which apps of ${f.name}?` : "Which apps?", { text: "There are many in this folder. Choose the ones you want to run.", fields: names.map((n) => [n, n, "check"]), yes: "Add" });
+      if (a && names.some((n) => a[n])) last = await put(names.filter((n) => a[n]));
+    }
+  }
+  if (last && found.length === 1) visit("project", { project: last.project });
+}
+
+/** Shows what can be made again and deletes what the user chooses. `of`: one project, or everything. */
+const clean = quietly(async (of) => {
+  const size = (bytes) => (bytes >= 1048576000 ? `${(bytes / 1073741824).toFixed(1)} GB` : `${Math.round(bytes / 1048576)} MB`);
+  const total = (items) => items.reduce((sum, i) => sum + i.bytes, 0);
+  toast("Measuring…");
+  const items = await aside("clean_look", { of });
+  if (!items.length) return toast("There is nothing to clean up");
+  const lines = new Map();
+  for (const i of items) {
+    const words = !of && i.usual ? i.project || "Packages of former projects" : `${!of && i.project ? `${i.project}: ` : ""}${i.name} (${i.about})`;
+    lines.set(words, [...(lines.get(words) ?? []), i]);
+  }
+  const rows = [...lines].sort(([, a], [, b]) => b[0].usual - a[0].usual || total(b) - total(a));
+  const a = await dialog(`${size(total(items.filter((i) => i.usual)))} can be freed`, { wide: true, yes: "Delete", text: "Packages, build output and caches. They come back at the next start. Code, .env files and the databases of your projects stay.",
+    fields: rows.map(([words, all], n) => [String(n), `${size(total(all))}  ${words}`, "check", all[0].usual]) });
+  const chosen = a ? rows.filter((_, n) => a[n]).flatMap(([, all]) => all) : [];
+  if (!chosen.length) return;
+  const sure = chosen.every((i) => i.usual) ? {} : await typed("delete", "Some of it can't be made again", "Files with keys or databases, or the data of former projects, are among what you chose.", "Delete for good");
+  if (!sure) return;
+  const end = await aside("clean", { of, ids: chosen.map((i) => i.id), ...sure });
+  toast([`${end.freed} freed`, ...end.kept].join(". "));
 });
 
 // ---- devices and settings: always about this device itself ----

@@ -181,6 +181,13 @@ impl App {
         let first = link.clone();
         std::thread::spawn(move || {
             reload_computers(&first);
+            // A laptop that only controls the computer at home begins there.
+            let only = Some(first.get().computers.computers.clone()).filter(|c| c.len() == 1).map(|c| c[0].key.clone());
+            if let Some(key) = only
+                && (first.ask)(None, "overview", json!({})).and_then(read::<Overview>).is_ok_and(|o| o.projects.is_empty())
+            {
+                first.then(move |app| if app.at.computer.is_none() && app.at.page == Page::Projects { app.at.computer = Some(key) });
+            }
             if let Ok(found) = (first.ask)(None, "older", json!({})).and_then(read) {
                 first.get().older = found;
                 first.ctx.request_repaint();
@@ -261,7 +268,14 @@ impl App {
             // An app of another computer comes to an address here first.
             let url = match (&computer, address) {
                 (None, Some(address)) => address,
-                _ => (link.ask)(computer.as_deref(), "open", json!({"project": project, "app": app}))?["address"].as_str().unwrap_or_default().to_string(),
+                _ => {
+                    let opened = (link.ask)(computer.as_deref(), "open", json!({"project": project, "app": app}))?;
+                    for note in opened["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        link.toast(note, false);
+                    }
+                    link.look_again();
+                    opened["address"].as_str().unwrap_or_default().to_string()
+                }
             };
             (link.ask)(None, "open_page", json!({"url": url})).map(|_| ())
         });
@@ -388,12 +402,14 @@ impl App {
         if !computers.computers.is_empty() {
             let name = |key: &Option<String>| computers.computers.iter().find(|c| Some(&c.key) == key.as_ref()).map_or(computers.own.clone(), |c| c.name.clone());
             let mut to = self.at.computer.clone();
-            egui::ComboBox::from_id_salt("computer").width(ui.available_width()).selected_text(name(&to)).show_ui(ui, |ui| {
+            let shown = name(&to);
+            let chooser = egui::ComboBox::from_id_salt("computer").width(ui.available_width()).selected_text(&shown).show_ui(ui, |ui| {
                 for key in std::iter::once(None).chain(computers.computers.iter().map(|c| Some(c.key.clone()))) {
                     let label = name(&key);
                     ui.selectable_value(&mut to, key, label);
                 }
             });
+            chooser.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Computer: {shown}")));
             if to != self.at.computer {
                 self.at.computer = to;
                 self.go(Page::Projects);

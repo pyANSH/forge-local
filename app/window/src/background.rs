@@ -143,6 +143,8 @@ fn settle() -> Result<(), Failure> {
     if store.state.settings.devices {
         forge::link::listen()?;
     }
+    forge::link::open_again(&store);
+    forge::link::follow();
     forge::share::close_expired(&mut store).ok();
     // After an update or a restart of the computer, running projects need their keepers again.
     for project in store.state.projects.keys().filter(|p| forge::run::current(&store, p).is_ok()) {

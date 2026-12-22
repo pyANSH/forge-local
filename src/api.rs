@@ -1,10 +1,10 @@
 //! Everything the window, the phone and other paired computers can do, as one set of named requests. Values of
 //! variables go in and never come out.
 
-use crate::docker::{Call, Docker, distributions};
-use crate::model::{ALL_APPS, Button, Place, Store, check_name, check_variable};
+use crate::docker::{Call, Container, Docker, distributions};
+use crate::model::{ALL_APPS, Button, Place, Store, Way, check_name, check_variable};
 use crate::run::{self, Options};
-use crate::{aws, detect, envfile, helper, link, mcp, net, services, share};
+use crate::{aws, clean, detect, envfile, helper, import as bring, link, mcp, net, services, share};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader};
 use std::sync::Mutex;
 
 /// Requests that take longer than a moment run on their own; the asker looks at their progress with `job`.
-const LONG: [&str; 10] = ["press", "add", "start", "stop", "seed", "save", "restore", "share", "unshare", "login"];
+const LONG: [&str; 15] = ["look_in", "import", "clean_look", "clean", "init", "press", "add", "start", "stop", "seed", "save", "restore", "share", "unshare", "login"];
 
 #[derive(Default)]
 struct Job {
@@ -67,20 +67,26 @@ pub fn from_window(computer: Option<&str>, op: &str, args: &Value) -> Result<Val
     let get = |key: &str| args[key].as_str().with_context(|| format!("\"{key}\" is missing"));
     if let Some(computer) = computer {
         if op == "open" {
-            // Everything the pages may call comes along, each under its own number.
-            let project = get("project")?;
-            let app = get("app")?;
-            let mut address = None;
-            for p in link::ask(store, computer, "ports", args)?.as_array().into_iter().flatten() {
-                let number = |key: &str| p[key].as_u64().and_then(|n| u16::try_from(n).ok()).context("port");
-                let port = link::bring_here(computer, project, number("inside")?, number("outside")?)?;
-                if p["app"] == app {
-                    address = Some(format!("http://localhost:{port}"));
-                }
-            }
-            return Ok(json!({"address": address.with_context(|| format!("{app} isn't running"))?}));
+            // Everything the pages may call comes along.
+            let (project, app) = (get("project")?, get("app")?);
+            let notes = link::bring_here(store, computer, project)?;
+            let port = link::here(computer, project).into_iter().find(|(a, _)| a.as_deref() == Some(app)).with_context(|| [vec![format!("{app} isn't running")], notes.clone()].concat().join(". "))?.1;
+            return Ok(json!({"address": format!("http://localhost:{port}"), "notes": notes}));
         }
-        let answer = link::ask(store, computer, op, args)?;
+        if op == "close_here" {
+            link::close_here(store, computer, get("project")?)?;
+            return Ok(json!(true));
+        }
+        let mut answer = link::ask(store, computer, op, args)?;
+        if op == "status" {
+            let here = link::here(computer, get("project")?);
+            for app in answer["apps"].as_array_mut().into_iter().flatten() {
+                app["here"] = json!(here.iter().find(|(a, _)| a.as_deref() == app["app"].as_str()).map(|(_, port)| format!("localhost:{port}")));
+            }
+            if let Some(notes) = answer["notes"].as_array_mut() {
+                notes.extend(link::notes_here(computer, get("project")?).into_iter().map(Value::from));
+            }
+        }
         if op == "overview" {
             let addresses = answer["addresses"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
             link::remember(store, computer, answer["name"].as_str().unwrap_or("computer"), addresses)?;
@@ -93,12 +99,15 @@ pub fn from_window(computer: Option<&str>, op: &str, args: &Value) -> Result<Val
         "agent" => helper::start(store, get("project")?, get("with")?, &wish(args), true)?,
         "computers" => json!({
             "own": net::own_name(),
-            "computers": store.state.computers.iter().map(|(key, c)| json!({"key": key, "name": c.name})).collect::<Vec<_>>(),
+            "computers": store.state.computers.iter().map(|(key, c)| json!({"key": key, "name": c.name, "sync": c.sync})).collect::<Vec<_>>(),
         }),
         "pair" => json!(link::pair(store, get("code")?, args["name"].as_str().unwrap_or(&net::own_name()))?),
+        "sync" => {
+            link::sync(store, get("key")?, args["on"].as_bool().context("on")?)?;
+            json!(true)
+        }
         "forget" => {
-            let key = get("key")?;
-            store.change(|s, _| Ok(s.computers.remove(key)))?;
+            link::forget(store, get("key")?)?;
             json!(true)
         }
         "devices" => {
@@ -159,12 +168,6 @@ pub fn from_window(computer: Option<&str>, op: &str, args: &Value) -> Result<Val
     })
 }
 
-pub struct Port {
-    pub app: Option<String>,
-    pub inside: u16,
-    pub outside: u16,
-}
-
 /// What an agent is asked to do.
 fn wish(a: &Value) -> helper::Wish<'_> {
     let get = |key: &str| a[key].as_str().map(str::trim).filter(|t| !t.is_empty());
@@ -172,10 +175,14 @@ fn wish(a: &Value) -> helper::Wish<'_> {
 }
 
 /// The ports of a running project that a browser uses. Databases stay on the computer.
-pub fn ports(store: &Store, project: &str) -> Result<Vec<Port>> {
-    let p = store.project(project)?;
+pub fn ports(store: &Store, project: &str) -> Result<Vec<Way>> {
     let pod = store.docker(project)?.containers(Some(project))?.into_iter().find(|c| c.role == "pod" && c.running).with_context(|| format!("{project} isn't running"))?;
-    let env = store.env(project, &pod.env)?;
+    ports_of(store, &pod)
+}
+
+pub fn ports_of(store: &Store, pod: &Container) -> Result<Vec<Way>> {
+    let p = store.project(&pod.project)?;
+    let env = store.env(&pod.project, &pod.env)?;
     let mut apps = BTreeMap::new();
     for (name, app) in p.apps.keys().filter_map(|n| Some((n, p.app_now(n)?))) {
         apps.insert(run::port_of(&app, &env.values(&store.vault, name)?), name.clone());
@@ -183,7 +190,7 @@ pub fn ports(store: &Store, project: &str) -> Result<Vec<Port>> {
     Ok(run::pairs(&pod.ports)
         .into_iter()
         .filter(|(inside, _)| !services::ALL.iter().any(|s| s.port == *inside))
-        .map(|(inside, outside)| Port { app: apps.get(&inside).cloned(), inside, outside })
+        .map(|(inside, outside)| Way { app: apps.get(&inside).cloned(), inside, outside })
         .collect())
 }
 
@@ -204,7 +211,8 @@ fn quick(op: &str, a: &Value) -> Result<Value> {
         "overview" => overview(store)?,
         "project" => project(store, get("project")?)?,
         "status" => serde_json::to_value(run::status(store, get("project")?)?)?,
-        "ports" => ports(store, get("project")?)?.iter().map(|p| json!({"app": p.app, "inside": p.inside, "outside": p.outside})).collect(),
+        "ports" => json!(ports(store, get("project")?)?),
+        "running" => link::running(store, a["since"].as_str())?,
         "logs" => json!(run::logs(store, get("project")?, get("part")?, a["lines"].as_u64().unwrap_or(200).min(2000) as usize, a["errors"].as_bool().unwrap_or(false))?),
         "folders" => folders(store, a["path"].as_str().unwrap_or_default())?,
         "agents" => helper::offer(store, get("project")?, false)?,
@@ -213,6 +221,16 @@ fn quick(op: &str, a: &Value) -> Result<Value> {
             let mut button: Button = serde_json::from_value(a["button"].clone()).context("button")?;
             button.agent = a["agent"].as_bool().unwrap_or(false);
             mcp::set_button(store, get("project")?, get("name")?, button, a["instead_of"].as_str())?;
+            json!(true)
+        }
+        "step_set" => {
+            let mut step: crate::model::Step = serde_json::from_value(a["step"].clone()).context("step")?;
+            step.agent = a["agent"].as_bool().unwrap_or(false);
+            mcp::set_step(store, get("project")?, step, a["instead_of"].as_str())?;
+            json!(true)
+        }
+        "step_remove" => {
+            mcp::remove_step(store, get("project")?, get("name")?, false)?;
             json!(true)
         }
         "button_remove" => {
@@ -290,7 +308,7 @@ fn quick(op: &str, a: &Value) -> Result<Value> {
             let project = get("project")?;
             typed(a, project)?;
             run::stop(store, project)?;
-            store.change(|s, _| Ok(s.projects.remove(project)))?;
+            store.change(|s, _| Ok(s.remove_project(project)))?;
             json!(true)
         }
         "settings" => json!({"windows": cfg!(windows), "run_in": store.state.settings.run_in, "distributions": distributions(), "key_place": store.vault.key_place}),
@@ -332,6 +350,31 @@ fn long(op: &str, a: &Value, say: &(dyn Fn(&str) + Sync)) -> Result<Value> {
             say("looking at the folder");
             let (name, apps) = mcp::add_project(store, &mcp::given_path(get("path")?), a["name"].as_str(), &names("apps"))?;
             json!({"project": name, "apps": apps})
+        }
+        // Nothing is changed yet: the user chooses from what there is.
+        "look_in" => {
+            let path = match a["address"].as_str() {
+                Some(address) => bring::clone(store, address, a["into"].as_str().map(mcp::given_path).as_deref(), &|l| say(l))?,
+                None => mcp::given_path(get("path")?),
+            };
+            say("looking for projects");
+            json!({"path": path, "found": bring::look_in(store, &path)?})
+        }
+        "import" => {
+            let wish = bring::Wish { name: a["name"].as_str(), apps: &names("apps"), env_files: a["env_files"].as_bool().unwrap_or(false) };
+            let (name, said) = bring::import(store, &mcp::given_path(get("path")?), &wish, &|l| say(l))?;
+            json!({"project": name, "said": said})
+        }
+        "clean_look" => json!(clean::look(store, a["of"].as_str(), &|l| say(l))?),
+        "clean" => {
+            let sure = a["confirm"].as_str() == Some("delete");
+            let (freed, kept) = clean::clean(store, a["of"].as_str(), &names("ids"), sure, &|l| say(l))?;
+            json!({"freed": clean::size(freed), "kept": kept})
+        }
+        "init" => {
+            let (project, env) = (get("project")?, get("env")?);
+            let confirmed = confirmed(store, project, env)?;
+            serde_json::to_value(mcp::run_init(store, project, env, confirmed, &|l| say(l))?)?
         }
         "start" => {
             let (project, env) = (get("project")?, get("env")?);
@@ -481,6 +524,13 @@ fn project(store: &Store, name: &str) -> Result<Value> {
             button["agent"] = json!(b.agent);
             button
         }).collect::<Vec<_>>(),
+        "init": p.init.iter().map(|s| {
+            let mut step = json!(s);
+            for (key, value) in [("makes", json!(s.makes)), ("from", json!(s.from)), ("agent", json!(s.agent)), ("due", json!(run::is_due(p, s)))] {
+                step[key] = value;
+            }
+            step
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -561,6 +611,6 @@ pub fn remove_env(s: &mut Store, project: &str, env: &str) -> Result<()> {
         run::stop(s, project)?;
     }
     run::delete_data(s, project, env)?;
-    s.change(|state, _| Ok(state.projects.get_mut(project).and_then(|p| p.envs.remove(env))))?;
+    s.change(|state, _| Ok(state.remove_env(project, env)))?;
     Ok(())
 }
