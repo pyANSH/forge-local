@@ -1,0 +1,5 @@
+{
+  "identifier": "app.forge.phone",
+  "app": { "windows": [{ "label": "main", "title": "Forge" }] },
+  "bundle": { "externalBin": [] }
+}

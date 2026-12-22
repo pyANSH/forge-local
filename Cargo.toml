@@ -1,0 +1,35 @@
+[workspace]
+members = ["app/src-tauri", "app/window"]
+default-members = [".", "app/window"]
+
+[package]
+name = "forge"
+version = "0.3.0"
+license = "MIT"
+edition = "2024"
+description = "Pick a project, pick an environment, press start."
+
+[dependencies]
+anyhow = "1"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+getrandom = "0.3"
+qrcodegen = "1"
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.10"
+toml = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true

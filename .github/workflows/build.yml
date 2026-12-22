@@ -1,0 +1,39 @@
+name: build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  computers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, formats: nsis }
+          - { os: macos-latest, target: universal-apple-darwin, formats: dmg }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, formats: "deb,appimage" }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: deb }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked -p forge -p forge-app
+      - run: node app/build.mjs --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-${{ matrix.target }}
+          if-no-files-found: error
+          path: target/${{ matrix.target }}/release/bundle/Forge_*
+
+  # Shows that the iPhone app builds. Installing it on a phone needs an Apple developer account for signing.
+  iphone:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-ios-sim
+      - working-directory: app
+        run: |
+          npx --yes @tauri-apps/cli@2 ios init --ci
+          npx --yes @tauri-apps/cli@2 ios build --target aarch64-sim --ci

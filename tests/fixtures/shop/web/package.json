@@ -1,0 +1,1 @@
+{"name":"web","private":true,"main":"server.js","scripts":{"dev":"node server.js"}}

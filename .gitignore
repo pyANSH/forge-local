@@ -1,0 +1,14 @@
+target/
+.env
+.env.*
+!.env.example
+app/src-tauri/gen/schemas/
+node_modules/
+dist/
+*.jks
+*.keystore
+*.pem
+*.p12
+*.key
+key.properties
+android.properties

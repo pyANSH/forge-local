@@ -1,0 +1,1 @@
+{"name":"api","private":true,"main":"server.js","scripts":{"dev":"node server.js","start":"npm run migrate && node server.js","migrate":"node migrate.js","seed":"node seed.js"},"dependencies":{"ioredis":"5.6.1","pg":"8.16.0"}}

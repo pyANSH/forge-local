@@ -1,0 +1,22 @@
+[package]
+name = "forge-phone"
+version = "0.3.0"
+license = "MIT"
+edition = "2024"
+description = "Forge on a phone"
+
+[lib]
+name = "forge_window"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+forge = { path = "../.." }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
