@@ -26,6 +26,28 @@ pub struct Overview {
     pub version: String,
     pub problems: Vec<String>,
     pub projects: Vec<Project>,
+    /// What waits for a person there. An older Forge asks at the terminal.
+    #[serde(default)]
+    pub approvals: Vec<Approval>,
+}
+/// The question of a command that needs a person.
+#[derive(Deserialize, Clone, PartialEq)]
+pub struct Approval {
+    pub id: u64,
+    /// One line that ends in a question mark.
+    pub title: String,
+    pub text: String,
+    /// The word to type.
+    #[serde(default)]
+    pub typed: Option<String>,
+    #[serde(default)]
+    pub danger: bool,
+    /// Seconds since 1970.
+    #[serde(default)]
+    pub asked: u64,
+    /// The command as it was typed, and its folder.
+    #[serde(default)]
+    pub by: String,
 }
 #[derive(Deserialize, Clone, PartialEq)]
 pub struct Project {
@@ -81,6 +103,17 @@ pub struct Info {
     pub buttons: Option<Vec<Button>>,
     #[serde(default)]
     pub init: Option<Vec<Step>>,
+    /// Its own limits for heavy work, instead of those in the settings.
+    #[serde(default)]
+    pub limits: Option<Caps>,
+    /// Its `.env` files that are in the vault now.
+    #[serde(default)]
+    pub vaulted: Vec<Vaulted>,
+}
+#[derive(Deserialize, Clone, PartialEq)]
+pub struct Vaulted {
+    pub path: String,
+    pub env: Option<String>,
 }
 /// What a fresh clone needs before its apps can start.
 #[derive(Deserialize, Clone, PartialEq, Default)]
@@ -92,6 +125,8 @@ pub struct Step {
     pub makes: Vec<String>,
     pub from: Vec<String>,
     pub agent: bool,
+    pub heavy: bool,
+    pub risky: bool,
     pub due: bool,
 }
 
@@ -141,6 +176,8 @@ pub struct Script {
     pub serves: bool,
     #[serde(default)]
     pub careful: bool,
+    #[serde(default)]
+    pub risky: bool,
 }
 #[derive(Deserialize, Clone, PartialEq, Default)]
 #[serde(default)]
@@ -152,6 +189,8 @@ pub struct Button {
     pub app: Option<String>,
     pub command: Option<String>,
     pub agent: bool,
+    pub heavy: bool,
+    pub risky: bool,
 }
 impl Button {
     pub fn does(&self) -> String {
@@ -215,6 +254,9 @@ pub struct AppStatus {
     #[serde(default)]
     pub here: Option<String>,
     pub problem: Option<String>,
+    /// Why it was started with limits.
+    #[serde(default)]
+    pub limited: Option<String>,
 }
 impl Status {
     pub fn running(&self) -> Option<&str> {
@@ -246,6 +288,104 @@ pub struct Settings {
     pub run_in: String,
     pub distributions: Vec<String>,
     pub key_place: String,
+}
+
+/// What one running part takes now.
+#[derive(Deserialize, Clone, PartialEq)]
+pub struct Usage {
+    pub part: String,
+    pub role: String,
+    /// Percent of one processor.
+    pub cpu: f64,
+    /// `120MiB / 2GiB`
+    pub memory: String,
+}
+impl Usage {
+    /// `4% CPU · 120 MiB`
+    pub fn said(&self) -> String {
+        let used = self.memory.split(" / ").next().unwrap_or_default().trim();
+        let used = used.find(|c: char| c.is_ascii_alphabetic()).map_or(used.to_string(), |at| format!("{} {}", &used[..at], &used[at..]));
+        format!("{:.0}% CPU · {used}", self.cpu)
+    }
+}
+
+/// CPU and memory for limited work.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+pub struct Caps {
+    pub cpus: f64,
+    pub memory: String,
+}
+impl Caps {
+    /// `2 CPUs and 2g`
+    pub fn said(&self) -> String {
+        format!("{} CPU{} and {} of memory", self.cpus, if self.cpus == 1.0 { "" } else { "s" }, self.memory)
+    }
+}
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+pub struct LimitSettings {
+    pub cpus: f64,
+    pub memory: String,
+    pub power_saver: bool,
+    pub gaming: bool,
+}
+/// The limits, and whether they count now.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+pub struct Limits {
+    pub power_saver: bool,
+    /// Not known without Orbit.
+    pub gaming: Option<bool>,
+    pub orbit_connected: bool,
+    pub limits: LimitSettings,
+    #[serde(default)]
+    pub project: Option<Caps>,
+}
+impl Limits {
+    /// Why heavy work is limited now, if it is.
+    pub fn now(&self) -> Option<&'static str> {
+        if self.power_saver && self.limits.power_saver {
+            Some("power saver is on")
+        } else if self.gaming == Some(true) && self.limits.gaming {
+            Some("Orbit gaming mode is on")
+        } else {
+            None
+        }
+    }
+    /// What heavy work of the project gets.
+    pub fn caps(&self) -> Caps {
+        self.project.clone().unwrap_or(Caps { cpus: self.limits.cpus, memory: self.limits.memory.clone() })
+    }
+}
+
+/// Whether agents may do for a while what otherwise waits for a person.
+#[derive(Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Bypass {
+    pub on: bool,
+    /// Seconds since 1970.
+    #[serde(default)]
+    pub until: Option<u64>,
+}
+impl Bypass {
+    /// Until when, if it is on: `14:30`.
+    pub fn until(&self) -> Option<String> {
+        self.until.filter(|_| self.on).map(clock)
+    }
+}
+
+/// What bypass mode let through, and when it was turned on or off.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+pub struct Activity {
+    pub at: u64,
+    #[serde(default)]
+    pub project: String,
+    pub what: String,
+}
+
+/// A moment in local time: `14:30`, or `Dec 22 14:30` when it isn't today.
+pub fn clock(at: u64) -> String {
+    let Ok(t) = jiff::Timestamp::from_second(at as i64) else { return String::new() };
+    let zone = jiff::tz::TimeZone::system();
+    let (then, now) = (t.to_zoned(zone.clone()), jiff::Timestamp::now().to_zoned(zone));
+    if then.date() == now.date() || at > now.timestamp().as_second() as u64 { then.strftime("%H:%M").to_string() } else { then.strftime("%b %-d %H:%M").to_string() }
 }
 
 /// A folder without the part everyone's folders start with.

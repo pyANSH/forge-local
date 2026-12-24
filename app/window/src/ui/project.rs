@@ -1,7 +1,7 @@
 //! One project: its tabs and its environments.
 
-use super::data::{Button, Env, Info, Status, Step, short};
-use super::dialog::{Answers, Extra, What, choose, pick, pre, row};
+use super::data::{Button, Caps, Env, Info, Limits, Status, Step, Usage, short};
+use super::dialog::{Answers, Extra, File, What, choose, pick, pre, row};
 use super::pages::{a_card, doing, header, problem, problem_with, scroll, switch};
 use super::*;
 
@@ -16,24 +16,24 @@ fn crumb(ui: &mut egui::Ui, words: &str) -> bool {
 
 pub fn page(app: &mut App, ui: &mut egui::Ui) {
     let name = app.at.project.clone();
-    let (detail, log, trouble, job, last) = {
+    let (detail, log, trouble, job, last, usage, limits) = {
         let s = app.link.get();
         let job = s.jobs.get(&(app.at.computer.clone(), name.clone())).map(|j| (j.op.clone(), j.lines.clone(), j.error.clone()));
         let last = s.overview.as_ref().and_then(|o| o.projects.iter().find(|p| p.project == name)?.last_env.clone());
-        (s.detail.clone(), s.log.clone(), s.trouble.clone(), job, last)
+        (s.detail.clone(), s.log.clone(), s.trouble.clone(), job, last, s.usage.clone(), s.limits.clone())
     };
     if crumb(ui, "‹  Projects") {
         return app.go(Page::Projects);
     }
     if let Some(trouble) = trouble {
-        header(ui, &name, None, "", |_| {});
+        header(ui, &name, &[], "", |_| {});
         if problem(app, ui, "Can't show this project", &trouble, "Try again") {
             app.link.look_again();
         }
         return;
     }
     let Some(detail) = detail else {
-        header(ui, &name, None, "Looking…", |_| {});
+        header(ui, &name, &[], "Looking…", |_| {});
         return skeleton_rows(ui, 3, 60.0);
     };
     let (info, status) = &*detail;
@@ -51,7 +51,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         None => ("Stopped", Tone::Neutral),
     };
     let sub = [running.unwrap_or_default(), &short(&info.folder)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-    header(ui, &name, Some(badge), &sub, |ui| {
+    // Heavy work is held small now; what runs as usual stays so.
+    let why = limits.as_deref().and_then(Limits::now).map(|why| format!("Limited: {why}"));
+    let badges: Vec<(&str, Tone)> = std::iter::once(badge).chain(why.as_deref().map(|w| (w, Tone::Warn))).collect();
+    header(ui, &name, &badges, &sub, |ui| {
         if busy {
             return;
         }
@@ -114,25 +117,26 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         match app.at.tab {
-            Tab::Overview => overview(app, ui, info, status, chosen),
+            Tab::Overview => overview(app, ui, info, status, chosen, usage.as_deref().map(Vec::as_slice).unwrap_or_default()),
             Tab::Environments => match app.at.env.as_ref().and_then(|env| known(Some(env))) {
                 Some(e) => environment(app, ui, info, e, running == Some(&e.env)),
                 None => environments(app, ui, info, running),
             },
             Tab::Sharing => sharing(app, ui, info, status),
-            Tab::About => about(app, ui, info),
+            Tab::About => about(app, ui, info, limits.as_deref()),
             // Shown above, at its own height, once nothing else is going on.
             Tab::Logs => {}
         }
     });
 }
 
-fn overview(app: &mut App, ui: &mut egui::Ui, info: &Info, status: &Status, chosen: Option<&Env>) {
+fn overview(app: &mut App, ui: &mut egui::Ui, info: &Info, status: &Status, chosen: Option<&Env>, usage: &[Usage]) {
     let running = status.running();
     let run_of = |app: &str| info.apps.iter().find(|a| a.app == app).map_or("", |a| a.now.as_deref().unwrap_or(&a.run));
     let now = running.and_then(|r| info.envs.iter().find(|e| e.env == r)).or(chosen);
     let can = !app.busy(&info.project);
     let start_one = |app: &mut App, ui: &mut egui::Ui, one: &str| {
+        shell_button(app, ui, info, one, now);
         if let Some(e) = now.filter(|_| can)
             && button_icon(ui, icon_play, "Start", Kind::Secondary, Size::Sm).on_hover_text(format!("Starts only {one}")).clicked()
         {
@@ -155,14 +159,22 @@ fn overview(app: &mut App, ui: &mut egui::Ui, info: &Info, status: &Status, chos
                 _ => ("crashed", Tone::Warn),
             };
             let place = if app.at.computer.is_none() { a.address.as_deref().map(|a| a.trim_start_matches("http://")) } else { a.here.as_deref() };
-            let sub = place.into_iter().chain(Some(run_of(&a.app)).filter(|r| !r.is_empty())).collect::<Vec<_>>().join(" · ");
-            row(ui, i, Some(dot), &a.app, &[(&a.state, tone)], &sub, |ui| {
+            let limited = a.limited.as_ref().map(|why| format!("limited: {why}"));
+            let sub = place.into_iter().chain(Some(run_of(&a.app)).filter(|r| !r.is_empty())).chain(limited.as_deref()).collect::<Vec<_>>().join(" · ");
+            let used = usage.iter().find(|u| u.role == "app" && u.part == a.app).map(Usage::said);
+            let mut badges = vec![(a.state.as_str(), tone)];
+            badges.extend(used.as_deref().map(|u| (u, Tone::Neutral)));
+            if a.limited.is_some() {
+                badges.push(("Limited", Tone::Warn));
+            }
+            row(ui, i, Some(dot), &a.app, &badges, &sub, |ui| {
                 if button(ui, "Logs", Kind::Secondary, Size::Sm).clicked() {
                     see(app, &a.app);
                 }
                 if a.address.is_some() && button_icon(ui, icon_external, "Open", Kind::Secondary, Size::Sm).clicked() {
                     app.open_app(&info.project, &a.app, a.address.as_deref());
                 }
+                shell_button(app, ui, info, &a.app, now);
             });
             if let Some(problem) = &a.problem {
                 ui.push_id(&a.app, |ui| pre(app, ui, problem));
@@ -228,7 +240,7 @@ fn overview(app: &mut App, ui: &mut egui::Ui, info: &Info, status: &Status, chos
                 }
             }
             if button_icon(ui, icon_plus, "New environment", if chosen.is_some() { Kind::Ghost } else { Kind::Primary }, Size::Md).clicked() {
-                new_environment(app, &info.project);
+                new_environment(app, info);
             }
         });
     });
@@ -246,15 +258,17 @@ fn buttons(app: &mut App, ui: &mut egui::Ui, info: &Info, all: &[Button], env: O
             let starts = b.command.is_none();
             let does = b.does();
             let sub = if b.about.is_empty() { does.clone() } else { format!("{} · {does}", b.about) };
-            let by: &[(&str, Tone)] = if b.agent { &[("Made for you", Tone::Neutral)] } else { &[] };
-            row(ui, i, None, &b.name, by, &sub, |ui| {
+            row(ui, i, None, &b.name, &marks(b.agent, b.heavy, b.risky), &sub, |ui| {
                 if button(ui, "Edit", Kind::Ghost, Size::Sm).clicked() {
                     button_dialog(app, info, b, true);
                 }
-                if let Some(e) = env.filter(|_| can)
-                    && button_icon(ui, icon_play, if starts { "Start" } else { "Run" }, Kind::Primary, Size::Sm).on_hover_text(&does).clicked()
-                {
-                    app.press(&info.project, "press", json!({"env": e.env, "name": b.name}), e.protected);
+                if let Some(e) = env.filter(|_| can) {
+                    if button_icon(ui, icon_play, if starts { "Start" } else { "Run" }, Kind::Primary, Size::Sm).on_hover_text(&does).clicked() {
+                        app.press(&info.project, "press", json!({"env": e.env, "name": b.name}), e.protected);
+                    }
+                    if b.heavy && button(ui, if starts { "Start limited" } else { "Run limited" }, Kind::Ghost, Size::Sm).on_hover_text("With the CPU and memory limits, whatever the power").clicked() {
+                        app.press(&info.project, "press", json!({"env": e.env, "name": b.name, "limited": true}), e.protected);
+                    }
                 }
             });
         }
@@ -281,17 +295,12 @@ fn buttons(app: &mut App, ui: &mut egui::Ui, info: &Info, all: &[Button], env: O
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for s in &a.scripts {
                     let r = ui.add_enabled(can && env.is_some(), egui::Button::new(egui::RichText::new(&s.name).font(egui::FontId::monospace(12.0)).color(t.text1)).fill(t.surface3).corner_radius(6.0));
-                    let hint = format!("{} {}\n{}", if s.serves { "Starts" } else { "Runs once in" }, a.app, s.text);
+                    let hint = format!("{} {}{}\n{}", if s.serves { "Starts" } else { "Runs once in" }, a.app, if s.risky || s.careful { ", after you say yes" } else { "" }, s.text);
+                    // What may change something that can't be undone is asked first.
                     if let Some(e) = env
                         && r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked()
                     {
-                        let args = json!({"env": e.env, "app": a.app, "script": s.name});
-                        if s.careful && !e.protected {
-                            let project = info.project.clone();
-                            app.dialog = Some(Dialog::new(format!("Run {}?", s.name), "Run it", move |app, _| app.press(&project, "press", args, false)).text(format!("It may change something that can't be undone. In {} with {}, it runs:\n{}", a.app, e.env, s.text)));
-                        } else {
-                            app.press(&info.project, "press", args, e.protected);
-                        }
+                        app.press(&info.project, "press", json!({"env": e.env, "app": a.app, "script": s.name}), e.protected);
                     }
                 }
             }));
@@ -309,13 +318,14 @@ fn button_dialog(app: &mut App, info: &Info, b: &Button, old: bool) {
     let gone = json!({"project": project, "name": was});
     let all = apps.clone();
     let save = move |app: &mut App, a: Answers| {
-        let made = if runs {
+        let mut made = if runs {
             json!({"about": a.get("about"), "app": a.get("app"), "command": a.get("command")})
         } else {
             let start: Vec<&String> = all.iter().filter(|x| a.on(&format!("start {x}"))).collect();
             let commands: serde_json::Map<String, Value> = start.iter().map(|x| ((*x).clone(), a.get(&format!("with {x}")))).filter(|(_, c)| !c.is_empty()).map(|(x, c)| (x, json!(c))).collect();
             json!({"about": a.get("about"), "start": start, "commands": commands})
         };
+        (made["heavy"], made["risky"]) = (json!(a.on("heavy")), json!(a.on("risky")));
         app.change("button_set", json!({"project": project, "name": a.get("name"), "button": made, "instead_of": old.then_some(was)}), "Saved");
     };
     let text = match (runs, b.agent) {
@@ -334,10 +344,59 @@ fn button_dialog(app: &mut App, info: &Info, b: &Button, old: bool) {
             d = d.field(&format!("with {}", a.app), format!("Command for {}, when it isn't {}", a.app, a.run), What::Text, b.commands.get(&a.app).map_or("", |c| c));
         }
     }
+    d = heavy_and_risky(d, b.heavy, b.risky);
     if old {
         d = d.extra(Extra::Instead("Delete this button", Box::new(move |app, _| app.change("button_remove", gone, "Deleted"))));
     }
     app.dialog = Some(d);
+}
+
+/// Small marks on a button or a step: who made it, and what it does to the computer and beyond.
+fn marks(agent: bool, heavy: bool, risky: bool) -> Vec<(&'static str, Tone)> {
+    [(agent, ("Made for you", Tone::Neutral)), (heavy, ("Heavy", Tone::Neutral)), (risky, ("Risky", Tone::Bad))].into_iter().filter(|(on, _)| *on).map(|(_, m)| m).collect()
+}
+
+fn heavy_and_risky(d: Dialog, heavy: bool, risky: bool) -> Dialog {
+    let on = |x: bool| if x { "yes" } else { "" };
+    d.field("heavy", "Heavy: it works the computer hard, like a build. Limited while the computer saves power or a game runs", What::Check, on(heavy))
+        .field("risky", "Risky: it may push, undo, delete or deploy. You say yes every time, and agents can't run it", What::Check, on(risky))
+}
+
+/// "Shell": a terminal on this screen inside the app's container. Only for this computer's own projects.
+fn shell_button(app: &mut App, ui: &mut egui::Ui, info: &Info, one: &str, env: Option<&Env>) {
+    if app.at.computer.is_none() && button(ui, "Shell", Kind::Secondary, Size::Sm).on_hover_text(format!("A terminal in {one}, with its code and packages")).clicked() {
+        shell(app, info, one, env.map(|e| e.env.as_str()));
+    }
+}
+
+fn shell(app: &mut App, info: &Info, one: &str, env: Option<&str>) {
+    let envs: Vec<(String, String)> = info.envs.iter().map(|e| (e.env.clone(), if e.protected { format!("{} (protected)", e.env) } else { e.env.clone() })).collect();
+    let (project, one) = (info.project.clone(), one.to_string());
+    let first = env.map(String::from).or(envs.first().map(|e| e.0.clone())).unwrap_or_default();
+    let mut d = Dialog::new(format!("Shell in {one}"), "Open a terminal", move |app, a| {
+        let (env, secrets, limited) = (a.get("env"), a.on("secrets"), a.on("limited"));
+        // With secrets, or in a protected environment, the shell's own command asks for the environment's name: once, and
+        // here in the window.
+        open_shell(app, json!({"project": project, "app": one, "env": Some(&env).filter(|e| !e.is_empty()), "secrets": secrets, "limited": limited}));
+    })
+    .text("A terminal opens here, in the app's container: its code, packages and plain values, without the secrets.");
+    if !envs.is_empty() {
+        d = d.field("env", "Environment", What::Pick(envs), &first);
+    }
+    app.dialog = Some(d.field("secrets", "With its secrets: Forge asks for the environment's name", What::Check, "").field("limited", "Limited, to keep the computer free", What::Check, ""));
+}
+
+/// Asks for the shell's command line, then opens it in a terminal. When none opens, the line can be copied.
+fn open_shell(app: &mut App, args: Value) {
+    app.away(move |link, computer| {
+        let made = (link.ask)(computer.as_deref(), "shell_command", args)?;
+        let line = made["line"].as_str().unwrap_or_default().to_string();
+        match (link.ask)(None, "terminal", json!({"program": made["program"], "args": made["args"]})) {
+            Ok(_) => link.toast("A terminal opens with the shell", true),
+            Err(e) => link.then(move |app| app.dialog = Some(Dialog::say("Run this in a terminal", "Close", Extra::Output(line)).text(format!("No terminal opened: {e}")))),
+        }
+        Ok(())
+    });
 }
 
 /// Hands an error, or the setting up of the buttons, to Claude Code or T3 Code.
@@ -440,13 +499,13 @@ fn environments(app: &mut App, ui: &mut egui::Ui, info: &Info, running: Option<&
         }
         ui.add_space(8.0);
         if button_icon(ui, icon_plus, "New environment", Kind::Primary, Size::Md).clicked() {
-            new_environment(app, &info.project);
+            new_environment(app, info);
         }
     });
 }
 
-fn new_environment(app: &mut App, project: &str) {
-    let project = project.to_string();
+fn new_environment(app: &mut App, info: &Info) {
+    let (project, folder) = (info.project.clone(), info.folder.as_str());
     app.dialog = Some(
         Dialog::new("New environment", "Create", move |app, a| {
             app.away(move |link, computer| {
@@ -464,8 +523,215 @@ fn new_environment(app: &mut App, project: &str) {
         })
         .field("env", "Name, for example demo or client-a", What::Text, "")
         .needed()
-        .field("text", "Its .env file (optional)", What::Long, ""),
+        .field("text", "Its .env file (optional)", What::Long, "")
+        .file(File::Text(folder.into())),
     );
+}
+
+/// Asks which saved values that differ are replaced: a box for each, or all at once. `items`: (id, words).
+pub(super) fn conflicts(title: &str, text: String, items: Vec<(String, String)>, yes: &str, act: impl FnOnce(&mut App, Vec<String>) + Send + 'static) -> Dialog {
+    let ids: Vec<String> = items.iter().map(|(id, _)| id.clone()).collect();
+    let mut d = Dialog::new(title, yes, move |app, a| act(app, ids.into_iter().filter(|id| a.on(&format!("replace:{id}"))).collect())).text(text).extra(Extra::Every);
+    for (id, words) in items {
+        d = d.field(&format!("replace:{id}"), format!("Replace {words}"), What::Check, "");
+    }
+    d
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect()
+}
+
+/// A .env file, pasted or chosen, and then the values that differ from those saved. `folder`: where to look for one first.
+pub(super) fn import_text(app: &mut App, args: Value, folder: &str, places: &[(String, String)], saved: &'static str) {
+    app.dialog = Some(
+        Dialog::new("Import a .env file", "Next", move |app, a| {
+            app.away(move |link, computer| {
+                let mut args = args;
+                (args["app"], args["text"]) = (json!(a.raw("app")), json!(a.raw("text")));
+                let look = (link.ask)(computer.as_deref(), "env_import_look", args.clone())?;
+                let differ = names(&look["conflicts"]);
+                let save = move |link: &Link, computer: Option<String>, mut args: Value, replace: Value| -> Result<(), String> {
+                    args["replace"] = replace;
+                    let said = (link.ask)(computer.as_deref(), "env_import", args)?;
+                    link.toast(format!("{}. {saved}", said.as_str().unwrap_or("Saved")), true);
+                    link.look_again();
+                    Ok(())
+                };
+                if differ.is_empty() {
+                    return save(link, computer, args, json!("none"));
+                }
+                let (env, new) = (args["env"].as_str().unwrap_or_default().to_string(), names(&look["new"]).len());
+                let text = format!("{new} new. These have another value in {env} already. The ticked ones are replaced, the others keep the value Forge has.");
+                link.then(move |app| {
+                    app.dialog = Some(conflicts("Replace saved values?", text, differ.iter().map(|n| (n.clone(), n.clone())).collect(), "Save", move |app, chosen| {
+                        app.away(move |link, computer| save(link, computer, args, json!(chosen)));
+                    }));
+                });
+                Ok(())
+            });
+        })
+        .text("Values that are saved already with another value are asked about first.")
+        .field("app", "For", What::Pick(places.to_vec()), EVERY)
+        .field("text", "Content", What::Long, "")
+        .needed()
+        .file(File::Text(folder.into())),
+    );
+}
+
+/// The values as a .env file: saved on this device, or copied. Never shown.
+fn export(app: &mut App, project: &str, e: &Env, places: &[(String, String)]) {
+    let (project, env, protected) = (project.to_string(), e.env.clone(), e.protected);
+    let mut d = Dialog::new(format!("Export {env}"), "Next", move |app, a| {
+        let args = json!({"project": project, "env": env, "app": a.raw("app"), "confirm": protected.then(|| a.get("name"))});
+        app.away(move |link, computer| {
+            let made = (link.ask)(computer.as_deref(), "env_export", args)?;
+            let (text, count) = (made["text"].as_str().unwrap_or_default().to_string(), made["count"].as_u64().unwrap_or(0));
+            let home = std::env::home_dir().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(std::env::home_dir).unwrap_or_default();
+            let path = home.join(format!("{project}-{env}.env")).display().to_string();
+            link.then(move |app| app.dialog = Some(saved_file(format!("{count} values of {env}"), text, path)));
+            Ok(())
+        });
+    })
+    .text("As .env text, with every value as it is. Forge doesn't show them here.")
+    .field("app", "For", What::Pick(places.to_vec()), EVERY);
+    if e.protected {
+        d = d.field("name", format!("{} is protected. Type {} to confirm", e.env, e.env), What::Text, "").must(&e.env);
+    }
+    app.dialog = Some(d);
+}
+
+/// "Save" asks for the place in the system's own dialog, unless one was typed or picked already.
+pub(super) fn saved_file(title: String, text: String, path: String) -> Dialog {
+    let (copy, field) = (text.clone(), path.clone());
+    Dialog::new(title.clone(), "Save", move |app, a| {
+        if a.picked("path") {
+            return save_file(app, text, a.raw("path"), true);
+        }
+        let chosen = a.get("path");
+        if chosen != path || app.no_chooser {
+            return save_file(app, text, chosen, false);
+        }
+        // It stays open for whoever cancels there.
+        app.dialog = Some(saved_file(title, text.clone(), path.clone()));
+        app.pick_file(Want::Save(path.into()), move |app, chosen| {
+            app.dialog = None;
+            save_file(app, text, chosen, true);
+        });
+    })
+    .text("It holds the real values: keep it out of git and chats.")
+    .field("path", "File", What::Text, &field)
+    .needed()
+    .file(File::Place)
+    .extra(Extra::Instead("Copy instead", Box::new(move |app, _| {
+        app.link.ctx.copy_text(copy);
+        app.link.toast("Copied. It holds the real values.", true);
+    })))
+}
+
+/// Writes on this device, wherever the values came from. A file that is there already is replaced only after a yes, here or
+/// in the system's own dialog.
+fn save_file(app: &mut App, text: String, path: String, replace: bool) {
+    app.away(move |link, _| {
+        let done = (link.ask)(None, "save_file", json!({"path": path, "text": text, "replace": replace}))?;
+        if done["exists"] == true {
+            link.then(move |app| {
+                app.dialog = Some(Dialog::new(format!("Replace {path}?"), "Replace", move |app, _| save_file(app, text, path, true)).text("A file of this name is there already.").danger());
+            });
+        } else {
+            link.toast(format!("Saved {}", done["saved"].as_str().unwrap_or(&path)), true);
+        }
+        Ok(())
+    });
+}
+
+/// Moves the project's .env files into the vault: first the files, then what differs, then it is done.
+fn move_files(app: &mut App, project: &str) {
+    let project = project.to_string();
+    app.away(move |link, computer| {
+        let look = (link.ask)(computer.as_deref(), "env_vault_look", json!({"project": project}))?;
+        let files = look["files"].as_array().cloned().unwrap_or_default();
+        if files.is_empty() {
+            return Err(format!("There are no .env files in the folder of {project}"));
+        }
+        let tracked = names(&look["tracked"]);
+        let list: Vec<String> = files.iter().map(|f| {
+            let apps = names(&f["apps"]);
+            let apps = if apps == [EVERY] { "every app".to_string() } else { apps.join(", ") };
+            let before = if f["before"] == true { ", in place of the one moved before, which is then gone" } else { "" };
+            format!("{}  →  {}{}, {apps}{before}", f["path"].as_str().unwrap_or_default(), f["env"].as_str().unwrap_or_default(), if f["new_env"] == true { " (new)" } else { "" })
+        }).collect();
+        let differ: Vec<(String, String)> = look["conflicts"].as_array().into_iter().flatten().map(|c| {
+            let app = c["app"].as_str().unwrap_or_default();
+            (c["id"].as_str().unwrap_or_default().to_string(), format!("{} in {}{}", c["name"].as_str().unwrap_or_default(), c["env"].as_str().unwrap_or_default(), if app == EVERY { String::new() } else { format!(", {app}") }))
+        }).collect();
+        let (new, same) = (look["new"].as_u64().unwrap_or(0), look["same"].as_u64().unwrap_or(0));
+        link.then(move |app| {
+            let title = "Move .env files into the vault";
+            if !tracked.is_empty() {
+                let text = format!("{} {} in git, so the values are in its history anyway, and moving them wouldn't take them out of there. Take them out of git first (git rm --cached {}), and change the values that matter.", tracked.join(", "), if tracked.len() == 1 { "is" } else { "are" }, tracked.join(" "));
+                app.dialog = Some(Dialog::say(title, "Close", Extra::Output(list.join("\n"))).text(text));
+                return;
+            }
+            let go = move |app: &mut App, replace: Value| {
+                app.away(move |link, computer| {
+                    let said = (link.ask)(computer.as_deref(), "env_vault", json!({"project": project, "replace": replace}))?;
+                    let lines = names(&said).join("\n");
+                    link.look_again();
+                    link.then(move |app| app.dialog = Some(Dialog::say("In the vault", "OK", Extra::Output(lines)).text("\"Put files back\" writes them into the folder again, as they were.")));
+                    Ok(())
+                });
+            };
+            let text = format!("Their values are sealed into these environments: {new} new, {same} the same already{}. Each file is kept as it was, sealed, and then deleted from the folder.", if differ.is_empty() { String::new() } else { format!(", {} with another value", differ.len()) });
+            let first = Dialog::new(title, if differ.is_empty() { "Move" } else { "Next" }, move |app, _| {
+                if differ.is_empty() {
+                    return go(app, json!("none"));
+                }
+                app.dialog = Some(conflicts("Replace saved values?", "These have another value in Forge already. The ticked ones are replaced, the others keep the value Forge has. Then the files are moved.".into(), differ, "Move", move |app, chosen| go(app, json!(chosen))));
+            });
+            app.dialog = Some(first.text(text).extra(Extra::Output(list.join("\n"))).wide());
+        });
+        Ok(())
+    });
+}
+
+/// Writes the files that were moved into the vault back into the folder.
+fn put_back(app: &mut App, project: &str) {
+    let project = project.to_string();
+    app.away(move |link, computer| {
+        let look = (link.ask)(computer.as_deref(), "env_revert_look", json!({"project": project}))?;
+        let stored = look.as_array().cloned().unwrap_or_default();
+        let there = stored.iter().any(|f| f["there"] == true && f["same"] != true);
+        let list: Vec<String> = stored.iter().map(|f| format!("{}{}", f["path"].as_str().unwrap_or_default(), if f["there"] == true && f["same"] != true { "  (a file with other content is there now)" } else { "" })).collect();
+        // The values come out, so a protected environment needs its name; with several of them, the project's.
+        let mut guarded: Vec<&str> = stored.iter().filter(|f| f["protected"] == true).filter_map(|f| f["env"].as_str()).collect();
+        guarded.sort();
+        guarded.dedup();
+        let word = match guarded[..] { [] => None, [one] => Some(one.to_string()), _ => Some(project.clone()) };
+        link.then(move |app| {
+            let confirm = word.clone();
+            let mut d = Dialog::new("Put files back", "Put back", move |app, a| {
+                let args = json!({"project": project, "current": a.on("current"), "force": a.on("force"), "confirm": confirm});
+                app.away(move |link, computer| {
+                    let said = (link.ask)(computer.as_deref(), "env_revert", args)?;
+                    link.toast(names(&said).join(". "), true);
+                    link.look_again();
+                    Ok(())
+                });
+            })
+            .text("Written into the folder again and taken out of the vault. The values stay in Forge.")
+            .extra(Extra::Output(list.join("\n")))
+            .field("current", "With the values Forge has now. The files as they were are then deleted for good", What::Check, "");
+            if there {
+                d = d.field("force", "Replace the files that are there now", What::Check, "");
+            }
+            if let Some(word) = word {
+                d = d.field("name", format!("Type {word} to confirm"), What::Text, "").must(&word);
+            }
+            app.dialog = Some(d);
+        });
+        Ok(())
+    });
 }
 
 fn environment(app: &mut App, ui: &mut egui::Ui, info: &Info, e: &Env, live: bool) {
@@ -513,23 +779,27 @@ fn environment(app: &mut App, ui: &mut egui::Ui, info: &Info, e: &Env, live: boo
             if button_icon(ui, icon_plus, "Add one", Kind::Primary, Size::Md).clicked() {
                 set_variable(app, with(json!({})), None, &places, saved);
             }
-            if button(ui, "Paste a .env file", Kind::Secondary, Size::Md).clicked() {
-                let args = with(json!({}));
-                app.dialog = Some(
-                    Dialog::new("Paste a .env file", "Save", move |app, a| {
-                        app.away(move |link, computer| {
-                            let mut args = args;
-                            (args["app"], args["text"]) = (json!(a.raw("app")), json!(a.raw("text")));
-                            let said = (link.ask)(computer.as_deref(), "env_import", args)?;
-                            link.toast(said.as_str().unwrap_or("Saved"), true);
-                            link.look_again();
-                            Ok(())
-                        });
-                    })
-                    .field("app", "For", What::Pick(places.clone()), EVERY)
-                    .field("text", "Content", What::Long, "")
-                    .needed(),
-                );
+        });
+    });
+
+    a_card(ui, "Files and the vault", "A .env file in, the values out as one, or the project's own .env files sealed and out of its folder.", |ui| {
+        if !info.vaulted.is_empty() {
+            let files: Vec<String> = info.vaulted.iter().map(|v| format!("{}{}", v.path, v.env.as_ref().map_or(String::new(), |e| format!(" ({e})")))).collect();
+            ui.label(rt(format!("In the vault: {}", files.join(", ")), Type::Caption, t.text2));
+            ui.add_space(8.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if button(ui, "Import", Kind::Secondary, Size::Md).clicked() {
+                import_text(app, with(json!({})), &info.folder, &places, saved);
+            }
+            if button(ui, "Export", Kind::Secondary, Size::Md).clicked() {
+                export(app, &project, e, &places);
+            }
+            if button(ui, "Move .env files into the vault", Kind::Secondary, Size::Md).clicked() {
+                move_files(app, &project);
+            }
+            if !info.vaulted.is_empty() && button(ui, "Put files back", Kind::Secondary, Size::Md).clicked() {
+                put_back(app, &project);
             }
         });
     });
@@ -773,7 +1043,9 @@ fn set_up(app: &mut App, ui: &mut egui::Ui, info: &Info, steps: &[Step]) {
         for (i, s) in steps.iter().enumerate() {
             let makes = if s.makes.is_empty() { String::new() } else { format!(" · makes {}", s.makes.join(", ")) };
             let state = if s.due { ("Runs at the next start", Tone::Warn) } else { ("Done", Tone::Ok) };
-            row(ui, i, None, &s.name, &[state], &format!("{} in {}{makes}", s.command, s.app), |ui| {
+            let mut badges = vec![state];
+            badges.extend(marks(false, s.heavy, s.risky));
+            row(ui, i, None, &s.name, &badges, &format!("{} in {}{makes}", s.command, s.app), |ui| {
                 if button(ui, "Edit", Kind::Ghost, Size::Sm).clicked() {
                     step_dialog(app, info, s, true);
                 }
@@ -805,7 +1077,7 @@ fn step_dialog(app: &mut App, info: &Info, s: &Step, old: bool) {
     let gone = json!({"project": project, "name": was});
     let list = |text: String| text.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect::<Vec<_>>();
     let save = move |app: &mut App, a: Answers| {
-        let step = json!({"name": a.get("name"), "app": a.get("app"), "command": a.get("command"), "makes": list(a.get("makes")), "from": list(a.get("from"))});
+        let step = json!({"name": a.get("name"), "app": a.get("app"), "command": a.get("command"), "makes": list(a.get("makes")), "from": list(a.get("from")), "heavy": a.on("heavy"), "risky": a.on("risky")});
         app.change("step_set", json!({"project": project, "step": step, "instead_of": old.then_some(was)}), "Saved");
     };
     let text = if s.agent { "An agent wrote this step, so it runs without your secrets. When you save it here it becomes yours and gets them." } else { "It runs once before a start, in the app's folder, with the app's packages." };
@@ -817,13 +1089,14 @@ fn step_dialog(app: &mut App, info: &Info, s: &Step, old: bool) {
         .field("command", "Command, for example npm run generate", What::Text, &s.command).needed()
         .field("makes", "Folders and files it makes, with commas between them", What::Text, &s.makes.join(", "))
         .field("from", "Files it reads: it runs again when they change (optional)", What::Text, &s.from.join(", "));
+    d = heavy_and_risky(d, s.heavy, s.risky);
     if old {
         d = d.extra(Extra::Instead("Delete this step", Box::new(move |app, _| app.change("step_remove", gone, "Deleted"))));
     }
     app.dialog = Some(d);
 }
 
-fn about(app: &mut App, ui: &mut egui::Ui, info: &Info) {
+fn about(app: &mut App, ui: &mut egui::Ui, info: &Info, limits: Option<&Limits>) {
     a_card(ui, "Folder", "", |ui| {
         ui.label(egui::RichText::new(&info.folder).font(egui::FontId::monospace(12.5)).color(tok().text1));
         ui.add_space(6.0);
@@ -837,6 +1110,9 @@ fn about(app: &mut App, ui: &mut egui::Ui, info: &Info) {
             app.work(&info.project, "add", json!({"path": info.folder, "name": info.project, "apps": apps}), |app, _| app.link.toast("Up to date", true));
         }
     });
+    if let Some(limits) = limits {
+        project_limits(app, ui, info, limits);
+    }
     if let Some(steps) = &info.init {
         set_up(app, ui, info, steps);
         a_card(ui, "", "", |ui| {
@@ -851,8 +1127,13 @@ fn about(app: &mut App, ui: &mut egui::Ui, info: &Info) {
         row(ui, 0, None, "Remove from Forge", &[], "Forge forgets the project and its variables. The folder and its code stay where they are.", |ui| {
             if button(ui, "Remove", Kind::DangerSoft, Size::Sm).clicked() {
                 let project = info.project.clone();
+                let mut text = "Forge forgets the project and deletes the variables saved for all of its environments. Its folder and local data stay.".to_string();
+                if !info.vaulted.is_empty() {
+                    let files: Vec<&str> = info.vaulted.iter().map(|v| v.path.as_str()).collect();
+                    text += &format!(" These .env files are only in Forge and are deleted with it: {}. To keep them, put them back first.", files.join(", "));
+                }
                 app.dialog = Some(
-                    Dialog::typed(&info.project, &format!("Remove {}", info.project), "Forge forgets the project and deletes the variables saved for all of its environments. Its folder and local data stay.", "Remove", move |app, name| {
+                    Dialog::typed(&info.project, &format!("Remove {}", info.project), &text, "Remove", move |app, name| {
                         app.away(move |link, computer| {
                             (link.ask)(computer.as_deref(), "remove", json!({"project": project, "confirm": name}))?;
                             link.then(|app| app.go(Page::Projects));
@@ -864,4 +1145,37 @@ fn about(app: &mut App, ui: &mut egui::Ui, info: &Info) {
             }
         });
     });
+}
+
+/// The project's own limits for heavy work, or those of the settings.
+fn project_limits(app: &mut App, ui: &mut egui::Ui, info: &Info, limits: &Limits) {
+    a_card(ui, "Limits", "What heavy work of this project gets while the computer saves power or a game runs.", |ui| {
+        let usual = Caps { cpus: limits.limits.cpus, memory: limits.limits.memory.clone() };
+        let (name, sub) = match &info.limits {
+            Some(own) => (own.said(), format!("Its own. Usually {}.", usual.said())),
+            None => (usual.said(), "As in the settings.".to_string()),
+        };
+        row(ui, 0, None, &name, &[], &sub, |ui| {
+            if button(ui, "Change", Kind::Secondary, Size::Sm).clicked() {
+                caps_dialog(app, &info.project, &limits.caps(), info.limits.is_some());
+            }
+        });
+    });
+}
+
+fn caps_dialog(app: &mut App, project: &str, now: &Caps, own: bool) {
+    let (project, back) = (project.to_string(), json!({"project": project, "limits": null}));
+    let mut d = Dialog::new(format!("Limits of {project}"), "Save", move |app, a| {
+        let cpus = a.get("cpus").replace(',', ".").parse::<f64>().unwrap_or(f64::NAN);
+        app.change("project_limits_set", json!({"project": project, "limits": {"cpus": cpus, "memory": a.get("memory")}}), "Saved. It counts from the next start.");
+    })
+    .text("Only for heavy work, or what you start limited. Everything else runs as it always does.")
+    .field("cpus", "CPUs, for example 2 or 1.5", What::Text, &now.cpus.to_string())
+    .needed()
+    .field("memory", "Memory, for example 2g or 512m", What::Text, &now.memory)
+    .needed();
+    if own {
+        d = d.extra(Extra::Instead("Back to the usual limits", Box::new(move |app, _| app.change("project_limits_set", back, "Saved"))));
+    }
+    app.dialog = Some(d);
 }

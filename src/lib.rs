@@ -3,10 +3,14 @@
 //! credentials.
 
 pub mod api;
+pub mod approve;
+pub mod ask;
 pub mod aws;
+pub mod bypass;
 pub mod clean;
 pub mod detect;
 pub mod docker;
+pub mod dotenv;
 pub mod envfile;
 pub mod helper;
 pub mod import;
@@ -16,6 +20,7 @@ pub mod mcp;
 pub mod model;
 pub mod moving;
 pub mod net;
+pub mod power;
 pub mod run;
 pub mod services;
 pub mod share;

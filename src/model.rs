@@ -30,6 +30,37 @@ pub struct State {
     /// any other may belong to another Forge on the same Docker.
     #[serde(default)]
     pub former: BTreeSet<String>,
+    /// The key Orbit gave this Forge, so it can ask whether gaming mode is on. Sealed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orbit: Option<String>,
+    /// Bypass mode: until when agents may do what otherwise waits for a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<Bypass>,
+    /// What agents did in bypass mode, and when it was turned on and off. The newest last. The last
+    /// two days in full, else 100.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<Activity>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Bypass {
+    /// When it was turned on, in seconds since 1970. A clock that says earlier than that was put back.
+    #[serde(default)]
+    pub from: u64,
+    /// Seconds since 1970.
+    pub until: u64,
+    /// The same two numbers, sealed: one written here by hand counts as off.
+    #[serde(default)]
+    pub sealed: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Activity {
+    /// Seconds since 1970.
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    pub what: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -43,6 +74,71 @@ pub struct Settings {
     pub devices: bool,
     /// The home networks paired devices may connect from, by the hardware address of the router.
     pub home: Vec<String>,
+    /// How much a heavy command may take while the computer saves power or a game runs.
+    pub limits: Limits,
+    /// The program of the Forge app that ran with this data. From then on it asks what a person has to answer, and the
+    /// terminal doesn't. Empty on a server that never had it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub app: String,
+}
+
+/// What a limited command gets, and when heavy commands are limited by themselves.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Limits {
+    pub cpus: f64,
+    /// Such as 2g.
+    pub memory: String,
+    /// Heavy commands are limited while the computer saves power.
+    pub power_saver: bool,
+    /// And while Orbit is in gaming mode.
+    pub gaming: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { cpus: 2.0, memory: "2g".into(), power_saver: true, gaming: true }
+    }
+}
+
+/// One project's own limits, instead of those in the settings.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Caps {
+    pub cpus: f64,
+    pub memory: String,
+}
+
+impl Caps {
+    pub fn check(&self) -> Result<()> {
+        if !(self.cpus >= 0.1 && self.cpus <= 256.0) {
+            bail!("cpus: a number from 0.1 to 256");
+        }
+        check_memory(&self.memory)
+    }
+}
+
+/// A size Docker understands, such as 512m or 4g.
+pub fn check_memory(memory: &str) -> Result<()> {
+    if memory_bytes(memory).is_none_or(|b| b < 6 << 20) {
+        bail!("memory: a number with m or g, such as 4g, and 6m at least");
+    }
+    Ok(())
+}
+
+/// `512m`, `4g`, `4GiB` in bytes.
+pub fn memory_bytes(memory: &str) -> Option<u64> {
+    let text = memory.trim().to_lowercase();
+    let text = text.trim_end_matches("ib").trim_end_matches('b');
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit: u64 = match &text[digits.len()..] {
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        "t" => 1 << 40,
+        _ => return None,
+    };
+    let number: f64 = digits.parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.0)?;
+    Some((number * unit as f64) as u64)
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -51,6 +147,9 @@ pub struct Device {
     pub added: u64,
     #[serde(default)]
     pub seen: u64,
+    /// Made with the vault when it was paired: a device written here by hand is no paired device.
+    #[serde(default)]
+    pub sealed: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -112,6 +211,35 @@ pub struct Project {
     /// The steps that were done, by name, and what they were done for.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub done: BTreeMap<String, String>,
+    /// Limits of its own for limited commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Caps>,
+    /// Its `.env` files that were moved into the vault, by their path in the folder, so they can be put back as they were.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vaulted: BTreeMap<String, Vaulted>,
+    /// What buttons and set-up steps that were marked as risky did, so that an agent can't take the mark off by saving
+    /// them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marked: Vec<Button>,
+}
+
+/// A `.env` file as it was, comments and order included. Sealed.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Vaulted {
+    pub sealed: String,
+    /// The id of the environment its values went to; none when it had no values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// And the apps, or every app.
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
+
+impl Vaulted {
+    /// Ties the sealed file to its project and path.
+    pub fn place(project: &str, path: &str) -> String {
+        format!("vaulted/{project}/{path}")
+    }
 }
 
 /// One set-up step: it makes what git doesn't bring, such as generated code. It runs by itself before the apps start,
@@ -132,6 +260,12 @@ pub struct Step {
     /// Not written by the person at this computer, so it runs without their secrets.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub agent: bool,
+    /// Takes a lot of processor or memory, like a build: limited while the computer saves power or a game runs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub heavy: bool,
+    /// Can do what can't be undone, like a deploy: a person confirms every run, and agents can't run it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub risky: bool,
 }
 
 impl Step {
@@ -186,6 +320,12 @@ pub struct Button {
     /// Not written by the person at this computer, so `command` runs without their secrets.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub agent: bool,
+    /// Takes a lot of processor or memory, like a build: limited while the computer saves power or a game runs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub heavy: bool,
+    /// Can do what can't be undone, like a deploy: a person confirms every run, and agents can't run it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub risky: bool,
 }
 
 impl Button {
@@ -234,6 +374,9 @@ pub struct App {
     /// Changes the database. Only ever run against a local one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migrate: Option<String>,
+    /// `migrate` wasn't written by the person at this computer, so it runs without their secrets.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub migrate_by_agent: bool,
     /// `run` changes the database too, so it is refused when the database is remote.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub run_changes_database: bool,
@@ -378,15 +521,32 @@ pub fn data_dir() -> Result<PathBuf> {
 }
 
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
+    write_after(path, bytes, |_| {})
+}
+
+/// The same. `first` sees the new file while nothing is in it yet. When it fails, nothing of it stays.
+pub fn write_after(path: &Path, bytes: &[u8], first: impl FnOnce(&Path)) -> Result<()> {
+    if path.is_dir() {
+        bail!("it is a folder");
+    }
+    let temporary = path.with_extension(format!("tmp{}", hex(&random::<8>()?)));
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&temporary, path)?;
+    first(&temporary);
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|_| std::fs::rename(&temporary, path)) {
+        std::fs::remove_file(&temporary).ok();
+        return Err(error.into());
+    }
+    // The new name has to be on the disk too, before anybody deletes what the file replaces. Not every drive can do that.
+    #[cfg(unix)]
+    if let Some(folder) = path.parent().and_then(|p| File::open(p).ok()) {
+        folder.sync_all().ok();
+    }
     Ok(())
 }
 
@@ -404,7 +564,7 @@ impl Store {
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         let _lock = lock(&dir)?;
         let state = read(&dir)?;
-        let has_values = state.projects.values().any(|p| p.envs.values().any(|e| e.vars.values().any(|v| !v.is_empty())));
+        let has_values = state.has_sealed();
         let vault = Vault::open(&dir, has_values)?;
         Ok(Self { dir, state, vault })
     }
@@ -504,6 +664,13 @@ fn read(dir: &Path) -> Result<State> {
 }
 
 impl State {
+    /// Something in here opens only with the key there is now, so a missing one is never replaced: a keychain can be
+    /// locked for a while, over SSH for example.
+    fn has_sealed(&self) -> bool {
+        self.identity.is_some() || self.orbit.is_some() || self.bypass.as_ref().is_some_and(|b| !b.sealed.is_empty()) || self.devices.values().any(|d| !d.sealed.is_empty())
+            || self.projects.values().any(|p| !p.vaulted.is_empty() || p.envs.values().any(|e| e.vars.values().any(|v| !v.is_empty())))
+    }
+
     pub fn remove_project(&mut self, name: &str) -> Option<Project> {
         let p = self.projects.remove(name)?;
         self.former.extend(p.apps.keys().map(|a| format!("fg-packages-{name}-{a}")));
@@ -543,6 +710,20 @@ mod tests {
         assert!(!s.left("fg-packages-shop-web-2") && !s.left("fg-packages-other-web") && !s.left("fg-data-other-cc-postgres"));
     }
 
+    #[test]
+    fn what_could_not_be_written_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("forge-model-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".env/inside")).unwrap();
+        assert!(write_after(&dir.join(".env"), b"A=1", |_| {}).unwrap_err().to_string().contains("folder"));
+        // It fails only at the end: a folder came in the way meanwhile.
+        assert!(write_after(&dir.join("late"), b"A=1", |_| std::fs::create_dir_all(dir.join("late/inside")).unwrap()).is_err());
+        let left = |dir: &Path| std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<BTreeSet<_>>();
+        assert_eq!(left(&dir), [".env", "late"].map(String::from).into());
+        write_after(&dir.join("new"), b"A=1", |_| {}).unwrap();
+        write_after(&dir.join("new"), b"A=2", |_| {}).unwrap();
+        assert_eq!((std::fs::read(dir.join("new")).unwrap(), left(&dir).len()), (b"A=2".to_vec(), 3));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn names_that_would_steer_docker_are_refused() {
@@ -568,6 +749,31 @@ mod tests {
             assert!(step(bad).check(&apps).is_err(), "{bad}");
         }
         assert!(Step { app: "web".into(), ..step("gen") }.check(&apps).is_err());
+    }
+
+    #[test]
+    fn limits_come_with_usual_values_and_are_checked() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.limits.cpus == 2.0 && settings.limits.memory == "2g" && settings.limits.power_saver && settings.limits.gaming);
+        let p: Project = serde_json::from_value(serde_json::json!({"root": "/shop", "place": "", "apps": {}, "envs": {}})).unwrap();
+        assert!(p.limits.is_none() && !serde_json::to_string(&p).unwrap().contains("limits"));
+        assert!(Caps { cpus: 1.5, memory: "512m".into() }.check().is_ok());
+        for (cpus, memory) in [(0.0, "2g"), (f64::NAN, "2g"), (300.0, "2g"), (2.0, "1m"), (2.0, "lots"), (2.0, "")] {
+            assert!(Caps { cpus, memory: memory.into() }.check().is_err(), "{cpus} {memory}");
+        }
+        assert_eq!(memory_bytes("2g"), Some(2 << 30));
+        assert_eq!(memory_bytes("512MiB"), Some(512 << 20));
+        assert!(memory_bytes("1.5G").unwrap() > memory_bytes("1g").unwrap());
+    }
+
+    #[test]
+    fn heavy_and_risky_are_written_only_when_so() {
+        let b = Button { app: Some("api".into()), command: Some("npm run build".into()), ..Default::default() };
+        assert!(!serde_json::to_string(&b).unwrap().contains("heavy"));
+        let back: Button = serde_json::from_str(&serde_json::to_string(&Button { heavy: true, risky: true, ..b }).unwrap()).unwrap();
+        assert!(back.heavy && back.risky);
+        let s: Step = serde_json::from_str(r#"{"name":"Make","app":"api","command":"make","heavy":true}"#).unwrap();
+        assert!(s.heavy && !s.risky);
     }
 
     #[test]

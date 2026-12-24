@@ -33,7 +33,7 @@ pub fn spawn(project: &str) -> Result<()> {
 
 /// Windows hands every open pipe to a new program, so whoever reads this command's output would wait for the keeper.
 #[cfg(windows)]
-fn keep_output_to_ourselves() {
+pub fn keep_output_to_ourselves() {
     use std::os::windows::io::{AsRawHandle, RawHandle};
     unsafe extern "system" {
         fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;

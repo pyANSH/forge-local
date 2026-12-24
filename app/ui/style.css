@@ -42,6 +42,7 @@ main > * { max-width: 1100px; margin-inline: auto; }
 .crumb { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 14px; padding: 4px 8px 4px 0; border: 0; background: none; color: var(--soft); font-weight: 500; font-size: 13.5px; cursor: pointer; }
 .crumb:hover { color: var(--text); }
 .card { background: var(--s1); border: 1px solid var(--edge); border-radius: 12px; padding: 16px; margin-bottom: 20px; }
+.card.banner { background: color-mix(in srgb, var(--warn) var(--tint), var(--s1)); border-color: color-mix(in srgb, var(--warn) 45%, transparent); padding: 10px 16px; }
 .row { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 10px 0; flex-wrap: wrap; }
 .row + .row { border-top: 1px solid var(--line); }
 .card > .row:last-child { padding-bottom: 0; }
@@ -69,6 +70,8 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .projects .row .b { min-height: 32px; padding-inline: 12px; font-size: 13.5px; border-radius: 8px; }
 .b.main { background: var(--accent); color: var(--on-accent); }
 .b.main:hover { background: var(--accent-hover); box-shadow: 0 2px 12px color-mix(in srgb, var(--accent) 25%, transparent); }
+.b.danger { background: var(--bad); color: var(--bg); }
+.b.danger:hover { background: color-mix(in srgb, var(--bad) 88%, var(--text)); }
 .b.bad { color: var(--bad); background: color-mix(in srgb, var(--bad) var(--tint), transparent); }
 .b.bad:hover { background: color-mix(in srgb, var(--bad) calc(var(--tint) * 1.8), transparent); }
 .b.ghost { background: none; color: var(--soft); }
@@ -144,6 +147,15 @@ details[open] > summary { margin-bottom: 8px; }
 dialog { width: min(480px, calc(100vw - 28px)); max-height: 86vh; border: 1px solid var(--line-strong); border-radius: 14px; padding: 20px; background: var(--s2); color: var(--text); overflow: auto; box-shadow: 0 16px 48px rgb(0 0 0 / .4); }
 dialog.wide { width: min(900px, calc(100vw - 28px)); }
 dialog::backdrop { background: rgb(5 6 8 / .62); }
+dialog.ask { width: min(600px, calc(100vw - 28px)); overflow: hidden; }
+dialog.ask[open] { display: flex; flex-direction: column; gap: 10px; }
+.ask h2 { margin: 0; outline: 0; overflow-wrap: anywhere; }
+.ask .text { flex: 0 1 auto; min-height: 90px; overflow: auto; }
+.ask .text p { margin: 0 0 8px; white-space: pre-line; overflow-wrap: anywhere; }
+/* All of it, in the order it is written, also when a part of it runs from right to left. */
+.ask .text pre { max-height: none; margin: 0 0 10px; unicode-bidi: bidi-override; }
+.ask label { margin: 0; }
+.ask .buttons { justify-content: flex-end; flex-wrap: nowrap; }
 dialog form > .buttons { justify-content: flex-end; margin-top: 16px; }
 #toast { position: fixed; bottom: calc(20px + env(safe-area-inset-bottom)); left: 50%; translate: -50% 8px; max-width: min(560px, calc(100vw - 28px)); padding: 10px 16px; border-radius: 10px; background: var(--s3); color: var(--text); border: 1px solid var(--line-strong); box-shadow: 0 6px 18px rgb(0 0 0 / .35); opacity: 0; pointer-events: none; transition: opacity .18s, translate .18s var(--ease); overflow-wrap: anywhere; }
 #toast.show { opacity: 1; translate: -50% 0; }
@@ -177,6 +189,9 @@ dialog form > .buttons { justify-content: flex-end; margin-top: 16px; }
   input[type=checkbox] { width: 44px; min-height: 26px; height: 26px; border-radius: 13px; }
   input[type=checkbox]::before { width: 22px; height: 22px; }
   input[type=checkbox]:checked::before { transform: translateX(18px); }
+  dialog.ask { width: 100vw; max-width: none; margin: auto 0 0; border-width: 1px 0 0; border-radius: 16px 16px 0 0; padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
+  .ask .buttons .b { flex: 1; }
+  .ask .buttons .grow { flex: 0 1 auto; }
   .looks button { width: calc(33% - 10px); }
   pre.log { height: calc(100vh - 380px); }
   #toast { bottom: calc(80px + env(safe-area-inset-bottom)); }

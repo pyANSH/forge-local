@@ -101,8 +101,6 @@ macro_rules! tokens {
         #[derive(Clone, Copy, Debug, PartialEq)]
         pub struct Tokens { $($(#[$m])* pub $name: $ty,)* }
         impl Tokens {
-            #[cfg(test)]
-            pub const FIELDS: usize = [$(stringify!($name)),*].len();
             /// `self` at t = 0, `o` at t = 1.
             pub fn lerp(&self, o: &Tokens, t: f32) -> Tokens {
                 Tokens { $($name: Blend::blend(&self.$name, &o.$name, t),)* }
@@ -1723,12 +1721,8 @@ pub fn badge(ui: &mut egui::Ui, text: &str, tone: Tone) -> Response {
     resp.on_hover_text(text)
 }
 
-/// Paints a badge with its top-left at `at`; returns its rect.
-pub fn badge_at(p: &Painter, at: Pos2, text: &str, tone: Tone) -> Rect {
-    badge_at_max(p, at, text, tone, 360.0)
-}
-
-/// [`badge_at`] with its text cut to `max_w` (a long status never makes a badge wider than that).
+/// Paints a badge with its top-left at `at`, its text cut to `max_w` (a long status never makes a badge wider than that);
+/// returns its rect.
 pub fn badge_at_max(p: &Painter, at: Pos2, text: &str, tone: Tone, max_w: f32) -> Rect {
     let (fill, fg) = tone_colors(tone);
     let g = crate::ui::text::clipped(p, text, medium(11.5), fg, max_w);

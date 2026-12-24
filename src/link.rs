@@ -3,7 +3,7 @@
 //! matter who else is on the network.
 
 use crate::model::{Computer, Device, State, Store, Way};
-use crate::vault::{hex, random, unhex};
+use crate::vault::{Vault, hex, random, unhex};
 use crate::{api, net};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, Once, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PAIR: u8 = 1;
@@ -21,6 +21,8 @@ const PIECE: usize = 16 * 1024;
 const LONGEST_REQUEST: u64 = 4 * 1024 * 1024;
 const LONGEST_ANSWER: u64 = 32 * 1024 * 1024;
 const MOST_CONNECTIONS: usize = 512;
+/// How long a whole greeting may take, however slowly its bytes come in.
+const GREETING: Duration = Duration::from_secs(10);
 
 /// FORGE_PORT is for tests.
 pub fn port() -> u16 {
@@ -194,6 +196,31 @@ struct Offer {
     until: Instant,
 }
 static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
+
+/// Ties a device's entry to its key. Ends in a colon, so nothing else that Forge seals has this place.
+fn paired_place(device: &str) -> String {
+    format!("paired device {device}:")
+}
+
+/// Whether this Forge itself let the device in. A paired device counts as the person here, so an entry that somebody
+/// wrote into the file by hand is worth nothing.
+pub fn is_paired(store: &Store, device: &str) -> bool {
+    store.state.devices.get(device).is_some_and(|d| store.vault.unseal(&d.sealed, &paired_place(device)).is_ok())
+}
+
+/// Paired devices reach this very process, so what waits in here is seen there.
+pub fn has_devices(store: &Store) -> bool {
+    *LISTENING.lock().unwrap_or_else(|e| e.into_inner()) && store.state.settings.devices && store.state.devices.keys().any(|d| is_paired(store, d))
+}
+
+/// Seals the entries from before that was done: whenever a Forge begins to wait for devices, until the app ran with this
+/// data for the first time. An unsealed one that comes after that is worth nothing.
+pub fn seal_devices(state: &mut State, vault: &Vault) -> Result<()> {
+    if !state.settings.app.is_empty() {
+        return Ok(());
+    }
+    state.devices.iter_mut().filter(|(_, d)| d.sealed.is_empty()).try_for_each(|(key, d)| { d.sealed = vault.seal("yes", &paired_place(key))?; Ok(()) })
+}
 static LISTENING: Mutex<bool> = Mutex::new(false);
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -220,11 +247,18 @@ pub fn listen() -> Result<()> {
         return Ok(());
     }
     let listener = TcpListener::bind(("0.0.0.0", port())).with_context(|| format!("port {} is in use, so devices can't connect", port()))?;
+    let mut store = Store::open()?;
+    if store.state.devices.values().any(|d| d.sealed.is_empty()) {
+        store.change(seal_devices)?;
+    }
     *listening = true;
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            if !Store::open().is_ok_and(|s| s.state.settings.devices) {
-                break;
+            match Store::open() {
+                Ok(s) if !s.state.settings.devices => break,
+                Ok(_) => {}
+                // It can fail for a moment. That lets nobody in, but the next one may knock again.
+                Err(_) => continue,
             }
             if OPEN.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
                 OPEN.fetch_sub(1, Ordering::SeqCst);
@@ -246,14 +280,87 @@ pub fn nudge() {
     TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port())), Duration::from_secs(1)).ok();
 }
 
+/// A connection from another device, from its greeting to its end.
+struct Guest {
+    stream: TcpStream,
+    /// See `net::way_in`.
+    way: String,
+    came: Instant,
+    /// Its key, once that is proved.
+    device: Option<String>,
+}
+
+impl Guest {
+    /// Without a store nobody can look, so a paired device stays.
+    fn may_stay(&self, store: Option<&Store>) -> bool {
+        match (&self.device, store) {
+            (None, _) => self.came.elapsed() < GREETING,
+            (Some(device), Some(store)) => is_welcome(store, device, &self.way),
+            (Some(_), None) => true,
+        }
+    }
+}
+
+/// Device access can be switched off, a home network taken back and a device removed while it is connected.
+fn is_welcome(store: &Store, device: &str, way: &str) -> bool {
+    store.state.settings.devices && net::still_open(&store.state.settings, way) && is_paired(store, device)
+}
+
+static GUESTS: Mutex<BTreeMap<u64, Guest>> = Mutex::new(BTreeMap::new());
+
+fn guests() -> MutexGuard<'static, BTreeMap<u64, Guest>> {
+    GUESTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A guest's place in the list, for as long as it is connected.
+struct Seat(u64);
+
+impl Seat {
+    fn take(stream: &TcpStream, way: String) -> Result<Self> {
+        static LOOK: Once = Once::new();
+        LOOK.call_once(|| drop(std::thread::spawn(show_out)));
+        let guest = Guest { stream: stream.try_clone()?, way, came: Instant::now(), device: None };
+        let mut all = guests();
+        let number = all.keys().next_back().map_or(0, |last| last + 1);
+        all.insert(number, guest);
+        Ok(Self(number))
+    }
+    fn belongs_to(&self, device: &str) {
+        if let Some(guest) = guests().get_mut(&self.0) {
+            guest.device = Some(device.into());
+        }
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        guests().remove(&self.0);
+    }
+}
+
+/// Ends the connections of those that may not stay, also in the middle of an answer or of an app's page.
+fn show_out() {
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let all = guests();
+        if all.is_empty() {
+            continue;
+        }
+        // Read while the list stands still, so a device that was paired just now is in it.
+        let store = Store::open().ok();
+        for guest in all.values().filter(|g| !g.may_stay(store.as_ref())) {
+            guest.stream.shutdown(Shutdown::Both).ok();
+        }
+    }
+}
+
 fn welcome(mut stream: TcpStream) -> Result<()> {
     let mut store = Store::open()?;
-    if !net::allowed(&store.state.settings, stream.peer_addr()?.ip(), stream.local_addr()?.ip()) {
-        bail!("not from here");
-    }
+    let way = net::way_in(&store.state.settings, stream.peer_addr()?.ip(), stream.local_addr()?.ip()).context("not from here")?;
+    let seat = Seat::take(&stream, way.clone())?;
     stream.set_nodelay(true)?;
     watch(&stream)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(GREETING))?;
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut kind = [0];
     stream.read_exact(&mut kind)?;
@@ -271,7 +378,7 @@ fn welcome(mut stream: TcpStream) -> Result<()> {
     let mut scratch = [0; 1024];
     noise.read_message(&receive(&mut stream)?, &mut scratch)?;
     let device = hex(noise.get_remote_static().context("no key")?);
-    if code.is_none() && !store.state.devices.contains_key(&device) {
+    if code.is_none() && !is_paired(&store, &device) {
         bail!("not paired");
     }
     let n = noise.write_message(&[], &mut scratch)?;
@@ -286,9 +393,14 @@ fn welcome(mut stream: TcpStream) -> Result<()> {
         }
         *offer = None;
         let name: String = hello["name"].as_str().unwrap_or("device").chars().filter(|c| !c.is_control()).take(40).collect();
-        store.change(|s, _| Ok(s.devices.insert(device, Device { name, added: now(), seen: now() })))?;
+        store.change(|s, vault| {
+            let sealed = vault.seal("yes", &paired_place(&device))?;
+            Ok(s.devices.insert(device.clone(), Device { name, added: now(), seen: now(), sealed }))
+        })?;
+        seat.belongs_to(&device);
         return channel.say(&json!({"ok": {"name": net::own_name(), "addresses": net::addresses()}}));
     }
+    seat.belongs_to(&device);
     if store.state.devices.get(&device).is_some_and(|d| d.seen + 60 < now()) {
         store.change(|s, _| {
             if let Some(d) = s.devices.get_mut(&device) {
@@ -297,11 +409,11 @@ fn welcome(mut stream: TcpStream) -> Result<()> {
             Ok(())
         })?;
     }
+    let device_name = store.state.devices.get(&device).map_or("a paired device".into(), |d| format!("the paired device {}", d.name));
     channel.wait_at_most(Some(Duration::from_secs(90)))?;
     while let Some(request) = channel.hear(LONGEST_REQUEST)? {
-        // It may have been removed while it was connected.
-        if !Store::open()?.state.devices.contains_key(&device) {
-            bail!("not paired any more");
+        if !is_welcome(&Store::open()?, &device, &way) {
+            bail!("not welcome any more");
         }
         let (op, args) = (request["op"].as_str().unwrap_or_default(), &request["args"]);
         if op == "forward" {
@@ -313,7 +425,7 @@ fn welcome(mut stream: TcpStream) -> Result<()> {
                 Err(error) => channel.say(&json!({"error": format!("{error:#}")})),
             };
         }
-        channel.say(&match api::from_device(op, args) {
+        channel.say(&match api::from_paired(&device_name, op, args) {
             Ok(answer) => json!({"ok": answer}),
             Err(error) => json!({"error": format!("{error:#}")}),
         })?;
@@ -905,4 +1017,51 @@ pub fn forget(store: &mut Store, computer: &str) -> Result<()> {
     }
     drop(all);
     store.change(|s, _| Ok(s.computers.remove(computer))).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_device_that_this_forge_let_in_is_paired() {
+        let vault = || Vault::with_key(&"07".repeat(32)).unwrap();
+        let state = json!({"devices": {"aa": {"name": "Phone", "added": 1}, "bb": {"name": "Laptop", "added": 1}}});
+        let mut store = Store { dir: "nowhere".into(), state: serde_json::from_value(state).unwrap(), vault: vault() };
+        assert!(!is_paired(&store, "aa") && !is_paired(&store, "cc"));
+        // Those from before are sealed, and a seal belongs to one device.
+        seal_devices(&mut store.state, &vault()).unwrap();
+        assert!(is_paired(&store, "aa") && is_paired(&store, "bb"));
+        let sealed = store.state.devices["aa"].sealed.clone();
+        store.state.devices.get_mut("bb").unwrap().sealed = sealed;
+        assert!(!is_paired(&store, "bb"));
+        // Once the app was here, one that somebody wrote into the file by hand stays worth nothing.
+        store.state.settings.app = "forge-app".into();
+        store.state.devices.get_mut("bb").unwrap().sealed.clear();
+        seal_devices(&mut store.state, &vault()).unwrap();
+        assert!(!is_paired(&store, "bb") && is_paired(&store, "aa"));
+    }
+
+    #[test]
+    fn a_connection_ends_when_its_device_may_not_connect_any_more() {
+        let state = json!({"settings": {"devices": true, "home": ["a0:b1"]}, "devices": {"aa": {"name": "Phone", "added": 1}}});
+        let mut store = Store { dir: "nowhere".into(), state: serde_json::from_value(state).unwrap(), vault: Vault::with_key(&"07".repeat(32)).unwrap() };
+        seal_devices(&mut store.state, &store.vault).unwrap();
+        let listener = TcpListener::bind((LOCAL[0], 0)).unwrap();
+        let guest = |device: Option<&str>, way: &str, ago: u64| Guest {
+            stream: TcpStream::connect(listener.local_addr().unwrap()).unwrap(), way: way.into(),
+            came: Instant::now().checked_sub(Duration::from_secs(ago)).unwrap(), device: device.map(String::from),
+        };
+        let (phone, at_home, stranger) = (guest(Some("aa"), "", 60), guest(Some("aa"), "a0:b1", 60), guest(Some("cc"), "", 0));
+        assert!(phone.may_stay(Some(&store)) && at_home.may_stay(Some(&store)) && phone.may_stay(None) && !stranger.may_stay(Some(&store)));
+        // One that never finishes its greeting goes, also when the store can't be read.
+        assert!(guest(None, "", 1).may_stay(None) && !guest(None, "", 11).may_stay(None) && !guest(None, "", 11).may_stay(Some(&store)));
+        store.state.settings.home.clear();
+        assert!(phone.may_stay(Some(&store)) && !at_home.may_stay(Some(&store)));
+        store.state.settings.devices = false;
+        assert!(!phone.may_stay(Some(&store)));
+        store.state.settings.devices = true;
+        store.state.devices.clear();
+        assert!(!phone.may_stay(Some(&store)));
+    }
 }

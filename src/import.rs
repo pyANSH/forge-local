@@ -63,18 +63,18 @@ fn find(store: &Store, dir: &Path, depth: usize, out: &mut Vec<Found>) -> Result
     Ok(())
 }
 
-struct EnvFile {
+pub struct EnvFile {
     /// Relative to the project.
-    path: String,
+    pub path: String,
     /// Relative folder of the app it is for; the project's own folder is ".".
-    dir: String,
-    env: String,
+    pub dir: String,
+    pub env: String,
     /// Later ones win.
-    rank: usize,
+    pub rank: usize,
 }
 
 /// `.env` and what belongs to it are for development; `.env.staging` is an environment of its own.
-fn env_files(root: &Path, dirs: &BTreeSet<String>) -> Vec<EnvFile> {
+pub fn env_files(root: &Path, dirs: &BTreeSet<String>) -> Vec<EnvFile> {
     let mut out = Vec::new();
     for dir in dirs.iter().cloned().chain([".".to_string()]).collect::<BTreeSet<_>>() {
         for e in std::fs::read_dir(root.join(&dir)).into_iter().flatten().flatten() {
@@ -119,7 +119,7 @@ pub struct Wish<'a> {
 /// Adds a project with an environment that runs everything locally, and those of its `.env` files. Says what it did.
 pub fn import(store: &mut Store, path: &Path, wish: &Wish, say: run::Say) -> Result<(String, Vec<String>)> {
     say("looking at the folder");
-    let (name, apps) = mcp::add_project(store, path, wish.name, wish.apps)?;
+    let (name, apps) = mcp::add_project(store, path, wish.name, wish.apps, false)?;
     let mut said = vec![format!("apps: {}", list(apps.iter()))];
     let p = store.project(&name)?.clone();
     if p.envs.is_empty() {
@@ -148,10 +148,7 @@ pub fn import(store: &mut Store, path: &Path, wish: &Wish, say: run::Say) -> Res
                 Ok(())
             })?;
         }
-        let of: Vec<&String> = p.apps.iter().filter(|(_, a)| a.dir == file.dir).map(|(n, _)| n).collect();
-        // One in the project's own folder is for all apps, unless an app lives there.
-        let of = if of.is_empty() { vec![crate::model::ALL_APPS.to_string()] } else { of.into_iter().cloned().collect() };
-        for app in of {
+        for app in apps_of(&p, &file.dir) {
             said.push(format!("{} from {}: {}", file.env, file.path, api::import(store, &name, &file.env, &app, &text)?));
         }
     }
@@ -160,6 +157,13 @@ pub fn import(store: &mut Store, path: &Path, wish: &Wish, say: run::Say) -> Res
     }
     said.iter().for_each(|s| say(s));
     Ok((name, said))
+}
+
+/// The apps a file of variables in this folder is for. One in the project's own folder is for all apps, unless an app
+/// lives there.
+pub fn apps_of(p: &crate::model::Project, dir: &str) -> Vec<String> {
+    let of: Vec<String> = p.apps.iter().filter(|(_, a)| a.dir == dir).map(|(n, _)| n.clone()).collect();
+    if of.is_empty() { vec![crate::model::ALL_APPS.to_string()] } else { of }
 }
 
 pub fn is_address(text: &str) -> bool {
@@ -211,7 +215,7 @@ pub fn clone(store: &Store, address: &str, into: Option<&Path>, say: run::Say) -
     let out = d.output("git", &["-c", "protocol.ext.allow=never", "clone", "--quiet", "--", address, &d.path(&folder)?], &Call { env: Some(&quiet), ..Default::default() })?;
     if !out.status.success() {
         let error = String::from_utf8_lossy(&out.stderr).replace(address, "the repository");
-        let error = error.lines().filter(|l| !l.trim().is_empty()).next_back().unwrap_or("it ended without a word").to_string();
+        let error = error.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("it ended without a word").to_string();
         bail!("git couldn't clone it: {}", without_login(&error));
     }
     Ok(folder)

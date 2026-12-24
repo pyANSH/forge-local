@@ -89,6 +89,45 @@ impl Docker {
         Ok(Running(child))
     }
 
+    /// Runs docker in this terminal: the person types into it and sees what it says. Values go through the
+    /// environment here too; into WSL by name, with WSLENV.
+    pub fn interactive(&self, args: &[String], env: &BTreeMap<String, String>) -> Result<std::process::ExitStatus> {
+        // Not `command()`: a program without a console window can't talk to this one.
+        let mut c = match self {
+            Self::Here => {
+                let mut c = Command::new("docker");
+                c.args(args);
+                c
+            }
+            Self::Wsl(distribution) => {
+                let mut script = "PATH=\"$PATH:$HOME/.local/bin\" exec docker".to_string();
+                for arg in args {
+                    script += &format!(" {}", quoted(arg));
+                }
+                let names: Vec<&str> = env.keys().map(String::as_str).filter(|n| !n.contains('.')).collect();
+                let mut c = Command::new("wsl.exe");
+                c.args(["-d", distribution, "--exec", "sh", "-c", &script]).current_dir(std::env::temp_dir());
+                c.env("WSLENV", [names.join(":"), std::env::var("WSLENV").unwrap_or_default()].join(":").trim_matches(':'));
+                c
+            }
+        };
+        c.envs(env).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        c.status().with_context(|| match self {
+            Self::Wsl(_) => "WSL isn't installed".to_string(),
+            Self::Here => "Docker isn't installed. Get it from https://docs.docker.com/get-docker/".into(),
+        })
+    }
+
+    /// CPU and memory of running containers, by name, in one look.
+    pub fn stats(&self, names: &[String]) -> Result<Vec<Usage>> {
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut args = vec!["stats".to_string(), "--no-stream".into(), "--format".into(), "{{json .}}".into()];
+        args.extend(names.iter().cloned());
+        Ok(self.run(&args)?.lines().filter_map(usage_of).collect())
+    }
+
     pub fn run<S: AsRef<str>>(&self, args: &[S]) -> Result<String> {
         self.call(args, Call::default())
     }
@@ -218,13 +257,13 @@ impl Docker {
 
     pub fn containers(&self, project: Option<&str>) -> Result<Vec<Container>> {
         let filter = project.map_or("label=forge.project".to_string(), |p| format!("label=forge.project={p}"));
-        let labels = ["project", "env", "role", "part", "ports", "until", "real"].map(|l| format!("{{{{.Label \"forge.{l}\"}}}}")).join("\t");
+        let labels = ["project", "env", "role", "part", "ports", "until", "real", "limited"].map(|l| format!("{{{{.Label \"forge.{l}\"}}}}")).join("\t");
         let text = self.run(&["ps", "-a", "--filter", &filter, "--format", &format!("{{{{.Names}}}}\t{{{{.State}}}}\t{{{{.Status}}}}\t{labels}\t.")])?;
         Ok(text
             .lines()
             .filter_map(|line| {
                 let f: Vec<&str> = line.split('\t').collect();
-                (f.len() == 11).then(|| Container {
+                (f.len() == 12).then(|| Container {
                     name: f[0].into(),
                     running: f[1] == "running",
                     status: f[2].into(),
@@ -235,6 +274,7 @@ impl Docker {
                     ports: f[7].into(),
                     until: f[8].parse().ok(),
                     real: f[9] == "yes",
+                    limited: f[10].into(),
                 })
             })
             .collect())
@@ -334,6 +374,25 @@ pub struct Container {
     pub until: Option<u64>,
     /// Started with a connection to real data. Only on the pod.
     pub real: bool,
+    /// Why it was started with limits, or empty.
+    pub limited: String,
+}
+
+/// What one container takes now.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+pub struct Usage {
+    pub name: String,
+    /// Percent of one processor: 250 is two and a half.
+    pub cpu: f64,
+    /// `120MiB / 2GiB`
+    pub memory: String,
+}
+
+/// One line of `docker stats --format '{{json .}}'`.
+pub fn usage_of(line: &str) -> Option<Usage> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let cpu = v["CPUPerc"].as_str()?.trim().trim_end_matches('%').parse().unwrap_or(0.0);
+    Some(Usage { name: v["Name"].as_str()?.into(), cpu, memory: v["MemUsage"].as_str().unwrap_or_default().into() })
 }
 
 /// The shell lines that give the program after them these variables.
@@ -371,6 +430,13 @@ mod tests {
         assert_eq!(d.path(Path::new(r"\\wsl$\ubuntu\home")).unwrap(), "/home");
         assert!(d.path(Path::new(r"\\wsl.localhost\Debian\home")).is_err());
         assert_eq!(from_wsl("Ubuntu", "/home/me"), PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"));
+    }
+
+    #[test]
+    fn usage_is_read_from_docker_stats() {
+        let line = r#"{"BlockIO":"0B / 0B","CPUPerc":"152.31%","Container":"ab","ID":"ab","MemPerc":"6.10%","MemUsage":"125.1MiB / 2GiB","Name":"fg-shop.app.api","NetIO":"1kB / 0B","PIDs":"12"}"#;
+        assert_eq!(usage_of(line), Some(Usage { name: "fg-shop.app.api".into(), cpu: 152.31, memory: "125.1MiB / 2GiB".into() }));
+        assert_eq!(usage_of("--"), None);
     }
 
     #[test]

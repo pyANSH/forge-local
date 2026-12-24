@@ -32,12 +32,16 @@ pub fn from_distribution(store: &mut Store, distribution: &str) -> Result<Vec<St
     }
     let mut projects = old.projects;
     let mut values = Vec::new();
-    for p in projects.values_mut() {
+    for (name, p) in projects.iter_mut() {
         if !p.tailnet.is_empty() {
             bail!("a project there is still shared on Tailscale. Stop that first: forge unshare <project>");
         }
         p.place = d.name();
         p.root = from_wsl(distribution, p.root.to_str().context("folder")?);
+        for (path, file) in &mut p.vaulted {
+            let place = crate::model::Vaulted::place(name, path);
+            file.sealed = store.vault.seal(&old_vault.unseal(&file.sealed, &place)?, &place)?;
+        }
         for env in p.envs.values_mut() {
             let apps: Vec<String> = env.vars.keys().cloned().collect();
             for app in apps {

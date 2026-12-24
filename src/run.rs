@@ -5,8 +5,9 @@
 //! with ports on this computer, and only on 127.0.0.1.
 
 use crate::docker::{Call, Container, Docker};
-use crate::model::{App, Choice, Env, Place, Step, Store, changed, list, lock_named};
-use crate::{aws, detect, services, vault};
+use crate::model::{App, Button, Choice, Env, Place, Step, Store, changed, list, lock_named, memory_bytes};
+use crate::power::{self, Limit};
+use crate::{aws, bypass, detect, services, vault};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -30,6 +31,12 @@ pub struct Options {
     /// A person confirmed the start of a protected environment.
     pub confirmed: bool,
     pub restart: bool,
+    /// What it starts takes a lot, so it is limited while the computer saves power or a game runs.
+    pub heavy: bool,
+    /// Limited in any case.
+    pub limited: bool,
+    /// A person said yes to the risky set-up steps that are due. In bypass mode nobody has to.
+    pub sure: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -40,6 +47,9 @@ pub struct AppStatus {
     pub address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Why it runs with limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limited: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -72,6 +82,19 @@ pub fn limits(memory: &str) -> Vec<String> {
     ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096", "--memory", memory, "--init"].map(String::from).to_vec()
 }
 
+/// The same, with the limit of a heavy command on top: fewer processors, the smaller memory of the two, and a label
+/// that says why.
+pub fn limits_with(memory: &str, limit: Option<&Limit>) -> Vec<String> {
+    let Some(limit) = limit else { return limits(memory) };
+    let smaller = match (memory_bytes(memory), memory_bytes(&limit.memory)) {
+        (Some(own), Some(cap)) if own < cap => memory,
+        _ => &limit.memory,
+    };
+    let mut args = limits(smaller);
+    args.extend(["--cpus".into(), limit.cpus.to_string(), "--label".into(), format!("forge.limited={}", limit.reason)]);
+    args
+}
+
 fn data_volume(project: &str, env: &Env, service: &str) -> String {
     format!("fg-data-{project}-{}-{service}", env.id)
 }
@@ -90,8 +113,11 @@ pub fn place(env: &Env, key: &str, values: &Values, needs: &[String]) -> Place {
     if remote { Place::Remote } else { Place::Local }
 }
 
+#[derive(Default)]
 struct Plan {
     apps: BTreeMap<String, (App, Values)>,
+    /// Apps that start with limits.
+    limited: BTreeMap<String, Limit>,
     local: Vec<String>,
     remote: Vec<String>,
     password: String,
@@ -100,10 +126,20 @@ struct Plan {
 }
 
 impl Plan {
-    /// Everything real that this start connects to.
-    fn real(&self, env: &Env) -> Vec<String> {
+    /// What the project's network and its AWS sign-in lead to, and the databases its variables name. A command that runs
+    /// apart is kept from these.
+    fn linked(&self, env: &Env) -> Vec<String> {
         let mut out: Vec<String> = self.remote.iter().cloned().chain(env.tunnels.keys().map(|t| format!("tunnel {t}"))).chain(env.aws_profile.iter().map(|_| "AWS".to_string())).collect();
         out.extend(self.apps.values().flat_map(|(_, values)| services::real_systems(values, &self.tunnels)));
+        out.sort();
+        out.dedup();
+        out
+    }
+    /// Everything real that this start connects to: also a service that no app says it needs. Whoever has the variables
+    /// reaches that one from anywhere. Variables of a local one lead to this computer by now.
+    fn real(&self, env: &Env) -> Vec<String> {
+        let mut out = self.linked(env);
+        out.extend(self.apps.values().flat_map(|(app, values)| services::ALL.iter().filter(|s| services::is_elsewhere(s.key, values, &app.needs)).map(|s| s.key.to_string())));
         out.sort();
         out.dedup();
         out
@@ -118,11 +154,39 @@ impl Plan {
     }
 }
 
-/// What would be opened to the world if this environment ran with its saved settings.
+/// What still runs from before the settings changed: tunnels that aren't saved any more, and anything real when nothing
+/// saved is. `real`: what the saved settings connect to.
+fn left_over(running: &[Container], env_name: &str, env: &Env, real: &[String]) -> Vec<String> {
+    let Some(pod) = running.iter().find(|c| c.role == "pod" && c.running && c.env == env_name) else { return vec![] };
+    let mut out: Vec<String> = running.iter().filter(|c| c.role == "tunnel" && c.env == env_name && !env.tunnels.contains_key(&c.part)).map(|c| format!("tunnel {}", c.part)).collect();
+    if out.is_empty() && pod.real && real.is_empty() {
+        out.push("real services since its last start".into());
+    }
+    out
+}
+
+/// Where localhost leads in what runs can't be known then, so nothing may change a database there.
+fn unchanged(project: &str, env_name: &str, left: &[String]) -> Result<()> {
+    if !left.is_empty() {
+        bail!("the settings of {env_name} changed since it was started, and it is still connected to {}. Restart {project} first.", left.join(", "));
+    }
+    Ok(())
+}
+
+/// What would be opened to the world by this environment: with its saved settings, or as it runs now.
 pub fn real_systems(store: &mut Store, project: &str, env_name: &str) -> Result<Vec<String>> {
+    // Without Docker nothing runs, and what comes next says so.
+    let running = store.docker(project)?.containers(Some(project)).unwrap_or_default();
+    real_with(store, project, env_name, &running)
+}
+
+/// The same, with what is known to run.
+pub fn real_with(store: &mut Store, project: &str, env_name: &str, running: &[Container]) -> Result<Vec<String>> {
     let env = store.env(project, env_name)?.clone();
     let commands = store.project(project)?.now.commands.clone();
-    Ok(plan(store, project, env_name, &Choice { commands, ..Default::default() })?.real(&env))
+    let mut real = plan(store, project, env_name, &Choice { commands, ..Default::default() })?.real(&env);
+    real.extend(left_over(running, env_name, &env, &real));
+    Ok(real)
 }
 
 fn plan(store: &mut Store, project: &str, env_name: &str, choice: &Choice) -> Result<Plan> {
@@ -155,6 +219,8 @@ fn plan(store: &mut Store, project: &str, env_name: &str, choice: &Choice) -> Re
     if apps.is_empty() {
         bail!("{project} has no apps to start");
     }
+    // One that a person marked as remote counts, whatever the apps say they need.
+    places.extend(env.services.iter().filter(|(_, p)| **p == Place::Remote).map(|(k, p)| (k.clone(), *p)));
     let pick = |wanted: Place| places.iter().filter(|(_, p)| **p == wanted).map(|(k, _)| k.clone()).collect::<Vec<_>>();
     let (local, remote) = (pick(Place::Local), pick(Place::Remote));
 
@@ -184,7 +250,7 @@ fn plan(store: &mut Store, project: &str, env_name: &str, choice: &Choice) -> Re
             values.entry("AWS_REGION".into()).or_insert(region(&env));
         }
     }
-    Ok(Plan { apps, local, remote, password, tunnels: env.tunnels.values().map(|t| t.port).collect() })
+    Ok(Plan { apps, local, remote, password, tunnels: env.tunnels.values().map(|t| t.port).collect(), ..Default::default() })
 }
 
 fn region(env: &Env) -> String {
@@ -193,12 +259,9 @@ fn region(env: &Env) -> String {
 
 /// Refuses a start that would run migrations or seeds against a database other people use.
 fn guard(plan: &Plan) -> Result<()> {
-    let databases: Vec<&str> = plan.remote.iter().map(String::as_str).filter(|k| services::is_database(k)).collect();
+    let databases: Vec<String> = plan.remote.iter().filter(|k| services::is_database(k)).cloned().collect();
     for (name, (app, values)) in &plan.apps {
-        let mut far: Vec<String> = databases.iter().filter(|d| app.needs.iter().any(|n| n == *d)).map(|d| d.to_string()).collect();
-        if far.is_empty() {
-            far = services::foreign_databases(values, &plan.tunnels);
-        }
+        let far = if databases.is_empty() { services::foreign_databases(values, &plan.tunnels) } else { databases.clone() };
         if app.run_changes_database && !far.is_empty() {
             bail!("{name} is started with \"{}\", which also migrates or seeds, and this environment uses a remote database ({}). Nothing was started. Put a start command without migrations in forge.toml, or make the database local.", app.run, far.join(", "));
         }
@@ -214,19 +277,22 @@ pub fn start(store: &mut Store, project: &str, env_name: &str, options: &Options
     }
     let _busy = lock_named(&store.dir, project)?;
     let running = d.containers(Some(project))?;
-    let live = running.iter().any(|c| c.role == "pod" && c.running && c.env == env_name);
-    let p = store.project(project)?;
-    let choice = choose(p, options, live, running.iter().filter(|c| c.role == "app").map(|c| c.part.as_str()));
-    let unchanged = p.apps.keys().filter(|a| choice.only.is_empty() || choice.only.contains(a)).all(|a| p.now.commands.get(a) == choice.commands.get(a));
-    let plan = plan(store, project, env_name, &choice)?;
+    let (choice, same) = ahead(store.project(project)?, env_name, options, &running);
+    let mut plan = plan(store, project, env_name, &choice)?;
     guard(&plan)?;
+    if let Some(limit) = power::limit(store, project, options.heavy, options.limited) {
+        let chosen: Vec<String> = if options.only.is_empty() { plan.apps.keys().cloned().collect() } else { options.only.clone() };
+        plan.limited = chosen.into_iter().filter(|a| plan.apps.contains_key(a)).map(|a| (a, limit.clone())).collect();
+    }
 
-    let same = live && unchanged
-        && plan.apps.keys().all(|a| running.iter().any(|c| c.role == "app" && c.part == *a && c.running && c.env == env_name));
-    if same && !options.restart {
+    if same {
         crate::keep::spawn(project)?;
         return status(store, project);
     }
+    let risky = risky_due(store.project(project)?, &plan);
+    // A person who said yes was asked about these.
+    let mut agreed = if options.sure { risky.clone() } else { vec![] };
+    allow_risky(store, project, env_name, risky, &mut agreed)?;
     // Everything that can fail without touching the running environment comes first.
     let used = ports(&plan, &env)?;
     crate::link::make_room(store, &used.iter().filter(|(_, visible)| **visible).map(|(port, _)| *port).collect::<Vec<_>>())?;
@@ -245,15 +311,11 @@ pub fn start(store: &mut Store, project: &str, env_name: &str, options: &Options
     });
     let fresh = fresh.into_inner().unwrap_or_else(|e| e.into_inner());
     if !fresh.is_empty() {
-        // Set-up steps can write into the packages, and those are new.
-        store.change(|s, _| {
-            let p = s.projects.get_mut(project).context("project")?;
-            let due: Vec<String> = p.init.iter().filter(|s| fresh.contains(&s.app)).map(|s| s.name.clone()).collect();
-            p.done.retain(|name, _| !due.contains(name));
-            Ok(())
-        })?;
+        due_again(store, project, &fresh)?;
     }
     installed?;
+    // With new packages others can be due than a moment ago.
+    allow_risky(store, project, env_name, risky_due(store.project(project)?, &plan), &mut agreed)?;
     if let Some(old) = running.iter().find(|c| c.role == "pod" && c.env != env_name) {
         say(&format!("stopping {}", old.env));
     }
@@ -263,9 +325,10 @@ pub fn start(store: &mut Store, project: &str, env_name: &str, options: &Options
         Ok(())
     })?;
 
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = plan.limited.iter().map(|(app, limit)| format!("{app}: {}", limit.said())).collect();
+    notes.iter().for_each(|n| say(n));
     let mut done = BTreeMap::new();
-    let up = bring_up(store, project, env_name, &env, &plan, &used, &mut notes, &mut done, say);
+    let up = bring_up(store, project, env_name, &env, &plan, &used, &mut notes, &mut done, &mut agreed, say);
     if !done.is_empty() {
         store.change(|s, _| Ok(s.projects.get_mut(project).map(|p| p.done.extend(done))))?;
     }
@@ -283,6 +346,15 @@ pub fn start(store: &mut Store, project: &str, env_name: &str, options: &Options
     let mut report = status(store, project)?;
     report.notes.extend(notes);
     Ok(report)
+}
+
+/// What a start brings up, and whether just that runs already, so that nothing happens.
+fn ahead(p: &crate::model::Project, env_name: &str, options: &Options, running: &[Container]) -> (Choice, bool) {
+    let live = running.iter().any(|c| c.role == "pod" && c.running && c.env == env_name);
+    let choice = choose(p, options, live, running.iter().filter(|c| c.role == "app").map(|c| c.part.as_str()));
+    let runs = |a: &String| running.iter().any(|c| c.role == "app" && c.part == *a && c.running && c.env == env_name);
+    let same = live && !options.restart && p.apps.keys().filter(|a| choice.only.is_empty() || choice.only.contains(a)).all(|a| runs(a) && p.now.commands.get(a) == choice.commands.get(a));
+    (choice, same)
 }
 
 /// What a start is about. A restart keeps to what runs, and an app or a group joins what runs in the same environment.
@@ -364,7 +436,7 @@ fn free_port(wanted: Option<u16>, busy: &[u16]) -> Result<u16> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bring_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan, used: &BTreeMap<u16, bool>, notes: &mut Vec<String>, done: &mut BTreeMap<String, String>, say: Say) -> Result<()> {
+fn bring_up(store: &mut Store, project: &str, env_name: &str, env: &Env, plan: &Plan, used: &BTreeMap<u16, bool>, notes: &mut Vec<String>, done: &mut BTreeMap<String, String>, agreed: &mut Vec<Step>, say: Say) -> Result<()> {
     let d = &store.docker(project)?;
     let pod = pod_name(project);
     let network = format!("container:{pod}");
@@ -432,16 +504,20 @@ fn bring_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan
             d.run(&["exec", &part_name(project, "service", "aws"), "awslocal", "s3", "mb", &format!("s3://{bucket}")]).ok();
         }
     }
-    set_up(store, project, env_name, env, plan, done, say)?;
+    set_up(store, project, env_name, env, plan, done, agreed, say)?;
     let local_database = plan.local.iter().any(|k| services::is_database(k));
     let remote_database = plan.remote.iter().any(|k| services::is_database(k));
     each(plan.apps.iter().collect(), |(name, (app, values))| {
         if let Some(command) = app.migrate.as_ref().filter(|_| local_database && !remote_database && app.needs.iter().any(|n| services::is_database(n))) {
             plan.only_local(name)?;
             say(&format!("{name}: preparing the local database"));
-            once(store, project, name, app, values, command, true).with_context(|| format!("{name}: \"{command}\" failed"))?;
+            let (held, values) = if app.migrate_by_agent { without_secrets(store, project, env_name, name, values)? } else { (Values::new(), values.clone()) };
+            once(store, project, name, app, &values, command, true, None).map_err(|error| {
+                let hint = if held.is_empty() { String::new() } else { format!("\nIt ran without your secrets ({}), because it wasn't written by you. If it needs them, make it a set-up step of your own.", list(held.keys())) };
+                error.context(format!("{name}: \"{command}\" failed{hint}"))
+            })?;
         }
-        start_app(store, project, env_name, name, app, values)
+        start_app(store, project, env_name, name, app, values, plan.limited.get(name))
     })?;
     each(plan.apps.iter().collect(), |(name, (app, values))| {
         say(&format!("{name}: waiting for port {}", port_of(app, values)));
@@ -462,6 +538,61 @@ fn mark_of(root: &std::path::Path, app: &App, step: &Step) -> String {
     format!("{:x}", hasher.finish())
 }
 
+/// A set-up step can do what can't be undone. One that the person didn't write is judged again by its words each time:
+/// the scripts it runs may have changed since it was saved.
+pub fn risky_step(p: &crate::model::Project, step: &Step) -> bool {
+    step.risky || (step.agent && p.apps.get(&step.app).is_some_and(|a| detect::risky(&p.root, a, &step.command)))
+}
+
+/// The same for a button.
+pub fn risky_button(p: &crate::model::Project, button: &Button) -> bool {
+    button.risky || (button.agent && crate::mcp::looks_risky(p, button))
+}
+
+/// The risky set-up steps that such a start would run. `again`: all steps are done again.
+pub fn risky_steps(store: &Store, project: &str, env_name: &str, options: &Options, again: bool) -> Result<Vec<Step>> {
+    let p = store.project(project)?;
+    let mut risky: Vec<Step> = p.init.iter().filter(|s| (again || is_due(p, s)) && risky_step(p, s)).cloned().collect();
+    if !risky.is_empty() {
+        // Without Docker nothing starts either, and the start says so.
+        let running = store.docker(project)?.containers(Some(project)).unwrap_or_default();
+        let (choice, same) = ahead(p, env_name, options, &running);
+        risky.retain(|s| !same && p.apps.contains_key(&s.app) && (choice.only.is_empty() || choice.only.contains(&s.app)));
+    }
+    Ok(risky)
+}
+
+fn risky_due(p: &crate::model::Project, plan: &Plan) -> Vec<Step> {
+    p.init.iter().filter(|s| plan.apps.contains_key(&s.app) && is_due(p, s) && risky_step(p, s)).cloned().collect()
+}
+
+/// Risky set-up steps run only when a person said yes to them this time, or in bypass mode, which is written down.
+/// `agreed` holds the whole steps: a yes to one doesn't count for another command under the same name.
+fn allow_risky(store: &mut Store, project: &str, env_name: &str, mut risky: Vec<Step>, agreed: &mut Vec<Step>) -> Result<()> {
+    risky.retain(|step| !agreed.contains(step));
+    if let Some(Step { name, .. }) = risky.first() {
+        if !bypass::is_on(store) {
+            if agreed.iter().any(|s| s.name == *name) {
+                bail!("the set-up step \"{name}\" changed since you said yes to it. Look at it and start again.");
+            }
+            bail!("the set-up step \"{name}\" is risky, so a person has to say yes to it: forge start {project} {env_name}");
+        }
+        bypass::record(store, project, format!("in bypass mode: allowed the risky set-up steps {} in {env_name}", list(risky.iter().map(|s| &s.name))));
+        agreed.extend(risky);
+    }
+    Ok(())
+}
+
+/// Set-up steps can write into an app's packages. When those are new, the steps are due again.
+fn due_again(store: &mut Store, project: &str, apps: &BTreeSet<String>) -> Result<()> {
+    store.change(|s, _| {
+        let p = s.projects.get_mut(project).context("project")?;
+        let due: Vec<String> = p.init.iter().filter(|s| apps.contains(&s.app)).map(|s| s.name.clone()).collect();
+        p.done.retain(|name, _| !due.contains(name));
+        Ok(())
+    })
+}
+
 /// Whether a set-up step runs before the next start.
 pub fn is_due(p: &crate::model::Project, step: &Step) -> bool {
     let Some(app) = p.apps.get(&step.app) else { return false };
@@ -469,19 +600,28 @@ pub fn is_due(p: &crate::model::Project, step: &Step) -> bool {
 }
 
 /// Does what a fresh clone needs, one step after the other. Local databases run already.
-fn set_up(store: &Store, project: &str, env_name: &str, env: &Env, plan: &Plan, done: &mut BTreeMap<String, String>, say: Say) -> Result<()> {
-    let p = store.project(project)?;
+#[allow(clippy::too_many_arguments)]
+fn set_up(store: &mut Store, project: &str, env_name: &str, env: &Env, plan: &Plan, done: &mut BTreeMap<String, String>, agreed: &mut Vec<Step>, say: Say) -> Result<()> {
+    let p = &store.project(project)?.clone();
     for step in p.init.iter().filter(|s| plan.apps.contains_key(&s.app) && is_due(p, s)) {
+        if risky_step(p, step) {
+            // The step before it can have changed what this one reads.
+            allow_risky(store, project, env_name, vec![step.clone()], agreed)?;
+        }
         say(&format!("set-up: {}", step.name));
         let (app, all) = &plan.apps[&step.app];
         let dir = p.root.join(&app.dir);
         if detect::run_changes_database(&dir, &step.command) {
             plan.only_local(&step.app)?;
         }
-        let real = plan.real(env);
+        let real = plan.linked(env);
         let apart = step.agent && !real.is_empty();
         let (held, values) = if step.agent { without_secrets(store, project, env_name, &step.app, all)? } else { (Values::new(), all.clone()) };
-        once(store, project, &step.app, app, &values, &step.command, !apart).map_err(|error| {
+        let limit = power::limit(store, project, step.heavy, false);
+        if let Some(limit) = &limit {
+            say(&format!("set-up: {}, {}", step.name, limit.said()));
+        }
+        once(store, project, &step.app, app, &values, &step.command, !apart, limit.as_ref()).map_err(|error| {
             let mut hint = String::new();
             if !held.is_empty() {
                 hint += &format!("\nIt ran without your secrets ({}), because it wasn't written by you. Edit the step and save it to make it yours.", list(held.keys()));
@@ -638,11 +778,12 @@ fn install(store: &Store, project: &str, name: &str, app: &App, say: Say) -> Res
 
 /// Runs one command with an app's code, values and network, and waits for it.
 /// `inside`: in the project's own network, where its databases and everything it is connected to are.
-fn once(store: &Store, project: &str, name: &str, app: &App, values: &Values, command: &str, inside: bool) -> Result<String> {
+#[allow(clippy::too_many_arguments)]
+fn once(store: &Store, project: &str, name: &str, app: &App, values: &Values, command: &str, inside: bool, limit: Option<&Limit>) -> Result<String> {
     let d = &store.docker(project)?;
     let mut args: Vec<String> = ["run", "--rm", "--name", &part_name(project, "once", name)].map(String::from).to_vec();
     args.extend(labels(project, "", "once", name));
-    args.extend(limits(app.memory.as_deref().unwrap_or("4g")));
+    args.extend(limits_with(app.memory.as_deref().unwrap_or("4g"), limit));
     args.extend(workspace(store, project, name, app)?);
     if inside {
         args.extend(["--network".into(), format!("container:{}", pod_name(project)), "--mount".into(), format!("type=volume,source={}-aws,target=/aws,readonly", pod_name(project))]);
@@ -657,12 +798,12 @@ fn once(store: &Store, project: &str, name: &str, app: &App, values: &Values, co
     Ok(last_lines(&text, 10))
 }
 
-fn start_app(store: &Store, project: &str, env_name: &str, name: &str, app: &App, values: &Values) -> Result<()> {
+fn start_app(store: &Store, project: &str, env_name: &str, name: &str, app: &App, values: &Values, limit: Option<&Limit>) -> Result<()> {
     let d = &store.docker(project)?;
     let pod = pod_name(project);
     let mut args: Vec<String> = ["run", "-d", "--name", &part_name(project, "app", name), "--network", &format!("container:{pod}")].map(String::from).to_vec();
     args.extend(labels(project, env_name, "app", name));
-    args.extend(limits(app.memory.as_deref().unwrap_or("4g")));
+    args.extend(limits_with(app.memory.as_deref().unwrap_or("4g"), limit));
     args.extend(workspace(store, project, name, app)?);
     args.extend(["--mount".into(), format!("type=volume,source={pod}-aws,target=/aws,readonly")]);
     args.extend(values.keys().flat_map(|k| ["-e".to_string(), k.clone()]));
@@ -677,14 +818,23 @@ pub fn replace_app(store: &mut Store, project: &str, name: &str, swaps: &[(Strin
     let choice = now_with(store.project(project)?, name);
     let mut plan = plan(store, project, &env_name, &choice)?;
     guard(&plan)?;
+    // The others stay as they are, and so does what their network leads to and what it is open to.
+    let (env, running) = (store.env(project, &env_name)?, d.containers(Some(project))?);
+    let real = plan.real(env);
+    if !real.is_empty() && !running.iter().any(|c| c.role == "pod" && c.real) {
+        bail!("the settings of {env_name} changed since it was started, and they lead to {} now. Restart {project} first.", real.join(", "));
+    }
+    unchanged(project, &env_name, &left_over(&running, &env_name, env, &real))?;
     let (app, mut values) = plan.apps.remove(name).with_context(|| format!("no app \"{name}\""))?;
     for value in values.values_mut() {
         for (from, to) in swaps {
             *value = value.replace(from, to);
         }
     }
+    // It keeps the limits it was started with.
+    let was = running.into_iter().find(|c| c.role == "app" && c.part == name).map(|c| c.limited).unwrap_or_default();
     d.remove(&[part_name(project, "app", name)])?;
-    start_app(store, project, &env_name, name, &app, &values)?;
+    start_app(store, project, &env_name, name, &app, &values, power::again(store, project, &was).as_ref())?;
     let container = part_name(project, "app", name);
     wait(Duration::from_secs(120), || listening(d, &pod_name(project), port_of(&app, &values)) || !is_running(d, &container));
     Ok(())
@@ -751,11 +901,11 @@ pub fn status(store: &Store, project: &str) -> Result<Status> {
         let address = outside.get(&port).map(|p| format!("http://localhost:{p}"));
         apps.push(if !c.running {
             let text = logs(store, project, &c.part, 200, true)?;
-            AppStatus { app: c.part.clone(), state: "stopped with an error".into(), address: None, problem: Some(text) }
+            AppStatus { app: c.part.clone(), state: "stopped with an error".into(), address: None, problem: Some(text), limited: None }
         } else if listening(d, &pod.name, port) {
-            AppStatus { app: c.part.clone(), state: "running".into(), address, problem: None }
+            AppStatus { app: c.part.clone(), state: "running".into(), address, problem: None, limited: Some(c.limited.clone()).filter(|l| !l.is_empty()) }
         } else {
-            AppStatus { app: c.part.clone(), state: "starting".into(), address, problem: None }
+            AppStatus { app: c.part.clone(), state: "starting".into(), address, problem: None, limited: Some(c.limited.clone()).filter(|l| !l.is_empty()) }
         });
     }
     let mut services: Vec<String> = all
@@ -791,16 +941,18 @@ pub fn logs(store: &Store, project: &str, part: &str, lines: usize, errors: bool
     })
 }
 
-/// Judged by the name, or by a value that looks like a random token.
+/// Judged by the name, or by a value that looks like a random token or holds a key: `AccountName=x;AccountKey=…`.
 fn sensitive(name: &str, value: &str) -> bool {
     let upper = name.to_uppercase();
-    let named = detect::looks_secret(name) || ["PWD", "DSN", "WEBHOOK", "PRIVATE", "SALT", "SIGNING", "CERT"].iter().any(|w| upper.contains(w)) || upper.ends_with("AUTH");
+    let named = detect::looks_secret(name) || ["PWD", "DSN", "WEBHOOK", "PRIVATE", "SALT", "SIGNING", "CERT", "CONNECTION_STRING", "CONN_STR"].iter().any(|w| upper.contains(w)) || upper.ends_with("AUTH");
     let token = value.len() >= 20
         && (value.starts_with("eyJ") || value.chars().all(|c| c.is_ascii_alphanumeric() || "-_+/=".contains(c)))
         && !value.starts_with('/')
         && value.chars().any(|c| c.is_ascii_digit())
         && value.chars().any(|c| c.is_ascii_alphabetic());
-    value.len() >= 6 && !["PWD", "OLDPWD"].contains(&name) && (named || token)
+    let lower = value.to_lowercase();
+    let keyed = ["key=", "password=", "pwd=", "secret=", "token=", "sig=", "signature="].iter().any(|w| lower.contains(w));
+    value.len() >= 6 && !["PWD", "OLDPWD"].contains(&name) && (named || token || keyed)
 }
 
 /// Hides known secrets, also when an app prints them itself.
@@ -813,10 +965,14 @@ pub fn mask(text: &str, values: &Values) -> String {
     secrets.extend(chosen.iter().filter(|(_, v)| v.contains('\n')).flat_map(|(k, v)| v.lines().filter(|l| l.trim().len() >= 12).map(|l| (*k, l.trim()))));
     for (name, value) in values {
         // postgres://user:password@host
-        if let Some((_, password)) = value.split_once("://").and_then(|(_, r)| r.rsplit_once('@')).and_then(|(login, _)| login.split_once(':')) {
-            if password.len() >= 4 {
-                secrets.push((name, password));
-            }
+        let Some((login, _)) = value.split_once("://").and_then(|(_, r)| r.rsplit_once('@')) else { continue };
+        let (user, password) = login.split_once(':').unwrap_or((login, ""));
+        if password.len() >= 4 {
+            secrets.push((name, password));
+        }
+        // https://token@github.com, also with nothing or GitHub's filler for a password
+        if user.len() >= 16 && !user.contains(['/', '?', '#']) && (password.len() < 4 || password == "x-oauth-basic") {
+            secrets.push((name, user));
         }
     }
     secrets.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
@@ -865,8 +1021,9 @@ pub fn explain(log: &str) -> Option<&'static str> {
 }
 
 /// Runs the saved seed, or saves a new one first. Only against local databases.
-/// `confirmed`: a person agreed to run it in a protected environment.
-pub fn seed(store: &mut Store, project: &str, confirmed: bool) -> Result<String> {
+/// `confirmed`: a person agreed to run it in a protected environment. `by_agent`: an agent asks for it now; only then
+/// does bypass mode give a seed an agent wrote the variables.
+pub fn seed(store: &mut Store, project: &str, confirmed: bool, by_agent: bool) -> Result<String> {
     let env_name = current(store, project)?;
     if store.env(project, &env_name)?.protected && !confirmed {
         bail!("{env_name} is protected. A person has to run its seed: forge seed {project} {env_name}");
@@ -875,11 +1032,28 @@ pub fn seed(store: &mut Store, project: &str, confirmed: bool) -> Result<String>
     let plan = plan(store, project, &env_name, &Choice::default())?;
     plan.only_local(&seed.app)?;
     let (app, values) = plan.apps.get(&seed.app).with_context(|| format!("no app \"{}\"", seed.app))?;
-    if !seed.agent {
-        return once(store, project, &seed.app, app, values, &seed.command, true);
+    let bypass = crate::bypass::is_on(store);
+    // Whoever wrote it: it runs in the project's network, for the local database, and so beside everything real.
+    let env = store.env(project, &env_name)?;
+    let real = plan.real(env);
+    unchanged(project, &env_name, &left_over(&store.docker(project)?.containers(Some(project))?, &env_name, env, &real))?;
+    // One that an agent wrote gets no secrets, so only what the network leads to counts for it.
+    let real = if crate::bypass::apart(seed.agent, by_agent, bypass) { plan.linked(env) } else { real };
+    if by_agent && crate::bypass::agent_command(&seed.command, seed.agent && detect::risky_locally(&store.project(project)?.root, app, &seed.command), bypass)? {
+        crate::bypass::note(store, project, &format!("ran the seed \"{}\" in {env_name}, which may publish or delete files", seed.command));
+    }
+    if crate::bypass::real(&env_name, &real, by_agent, false, bypass)? {
+        crate::bypass::note(store, project, &format!("ran the seed \"{}\" in {env_name}, which is connected to {}", seed.command, real.join(", ")));
+    }
+    let agent_wrote = crate::bypass::apart(seed.agent, by_agent, bypass);
+    if seed.agent && !agent_wrote {
+        crate::bypass::note(store, project, &format!("the seed \"{}\", written by an agent, ran with the variables of {env_name}", seed.command));
+    }
+    if !agent_wrote {
+        return once(store, project, &seed.app, app, values, &seed.command, true, None);
     }
     let (held, values) = without_secrets(store, project, &env_name, &seed.app, values)?;
-    once(store, project, &seed.app, app, &values, &seed.command, true).map_err(|error| {
+    once(store, project, &seed.app, app, &values, &seed.command, true, None).map_err(|error| {
         let hint = if held.is_empty() { String::new() } else { format!("\nA seed written by an agent runs without your secrets ({}). If it needs them, a person can save it: forge seed {project} {env_name} --app {} --command \"…\"", list(held.keys()), seed.app) };
         error.context(format!("the seed failed{hint}"))
     })
@@ -901,6 +1075,10 @@ pub struct Task<'a> {
     pub by_agent: bool,
     /// A person agreed to run it in a protected environment.
     pub confirmed: bool,
+    /// It takes a lot, so it is limited while the computer saves power or a game runs.
+    pub heavy: bool,
+    /// Limited in any case.
+    pub limited: bool,
 }
 
 const TASK_LIMIT: Duration = Duration::from_secs(60 * 60);
@@ -917,32 +1095,52 @@ pub fn task(store: &mut Store, project: &str, env_name: &str, task: &Task, say: 
         let p = store.project(project)?;
         p.root.join(&p.apps.get(name).with_context(|| format!("no app \"{name}\""))?.dir)
     };
-    let live = current(store, project).is_ok_and(|c| c == env_name);
+    let running = d.containers(Some(project))?;
+    let live = running.iter().any(|c| c.role == "pod" && c.running && c.env == env_name);
     let plan = plan(store, project, env_name, &if live { now_with(store.project(project)?, name) } else { Choice::default() })?;
+    let mut real = plan.real(&env);
+    let left = left_over(&running, env_name, &env, &real);
     if detect::run_changes_database(&dir, task.command) {
+        unchanged(project, env_name, &left)?;
         plan.only_local(name)?;
         if !live {
             bail!("\"{}\" works on the database. Start {project} in {env_name} first.", task.command);
         }
     }
-    let real = plan.real(&env);
-    if task.by_agent && !task.foreign && !real.is_empty() {
-        bail!("{env_name} is connected to {}, so a person has to press this", real.join(", "));
+    // What runs counts too, not only what is saved.
+    let mut linked = plan.linked(&env);
+    linked.extend(left.iter().cloned());
+    real.extend(left);
+    let bypass = crate::bypass::is_on(store);
+    if crate::bypass::real(env_name, &real, task.by_agent, task.foreign, bypass)? {
+        crate::bypass::note(store, project, &format!("ran \"{}\" in {env_name}, which is connected to {}", task.command, real.join(", ")));
+    }
+    // In bypass mode a command an agent wrote and asks to run runs like the user's own, and that is written down.
+    let foreign = crate::bypass::apart(task.foreign, task.by_agent, bypass);
+    if task.foreign && !foreign {
+        crate::bypass::note(store, project, &format!("\"{}\", written by an agent, ran with the variables of {env_name}", task.command));
     }
     let (app, all) = plan.apps.get(name).context("app")?;
-    let (held, values) = if task.foreign { without_secrets(store, project, env_name, name, all)? } else { (Values::new(), all.clone()) };
+    let (held, values) = if foreign { without_secrets(store, project, env_name, name, all)? } else { (Values::new(), all.clone()) };
     let container = part_name(project, "task", name);
     if is_running(d, &container) {
         bail!("something is still running in {name}. Stop it first.");
     }
     d.remove(std::slice::from_ref(&container))?;
-    install(store, project, name, app, say)?;
+    if install(store, project, name, app, say)? {
+        due_again(store, project, &[name.to_string()].into())?;
+    }
+    let limit = power::limit(store, project, task.heavy, task.limited);
+    let said = limit.as_ref().map(Limit::said);
+    if let Some(said) = &said {
+        say(said);
+    }
 
     // In the project's own network it reaches the databases, and everything else the environment is connected to.
-    let inside = live && !(task.foreign && !real.is_empty());
+    let inside = live && !(foreign && !linked.is_empty());
     let mut args: Vec<String> = ["run", "--rm", "--name", &container, "-e", "NO_COLOR=1"].map(String::from).to_vec();
     args.extend(labels(project, env_name, "task", name));
-    args.extend(limits(app.memory.as_deref().unwrap_or("4g")));
+    args.extend(limits_with(app.memory.as_deref().unwrap_or("4g"), limit.as_ref()));
     args.extend(workspace(store, project, name, app)?);
     if inside {
         args.extend(["--network".into(), format!("container:{}", pod_name(project)), "--mount".into(), format!("type=volume,source={}-aws,target=/aws,readonly", pod_name(project))]);
@@ -986,6 +1184,7 @@ pub fn task(store: &mut Store, project: &str, env_name: &str, task: &Task, say: 
     }
     let status = child.wait()?;
     let text = tail.into_iter().collect::<Vec<_>>().join("\n").trim().to_string();
+    let text = match said { Some(said) => format!("({said})\n{text}").trim_end().to_string(), None => text };
     if status.success() && !late {
         return Ok(text);
     }
@@ -1000,7 +1199,7 @@ pub fn task(store: &mut Store, project: &str, env_name: &str, task: &Task, say: 
     if !live {
         said.push(format!("{project} wasn't running in {env_name}, so its databases weren't there."));
     } else if !inside {
-        said.push(format!("It ran apart from {}, because it wasn't written by you.", real.join(", ")));
+        said.push(format!("It ran apart from {}, because it wasn't written by you.", linked.join(", ")));
     }
     if !held.is_empty() {
         said.push(format!("It ran without your secrets ({}), because it wasn't written by you. Edit the button and save it to make it yours.", list(held.keys())));
@@ -1014,6 +1213,89 @@ pub fn stop_tasks(store: &Store, project: &str) -> Result<()> {
     let d = store.docker(project)?;
     let names: Vec<String> = d.containers(Some(project))?.into_iter().filter(|c| c.role == "task").map(|c| c.name).collect();
     d.remove(&names)
+}
+
+/// An interactive shell with an app's code, packages and image.
+pub struct Shell<'a> {
+    pub app: &'a str,
+    /// With the user's secrets, not only the plain values.
+    pub secrets: bool,
+    /// A person typed the environment's name: needed for the secrets, and for a protected environment.
+    pub confirmed: bool,
+    pub heavy: bool,
+    pub limited: bool,
+}
+
+/// Opens a shell in this terminal, the way `task` runs a command: the same image, folders, packages and limits. It
+/// joins the project's network when the project runs in that environment. Answers the shell's exit code.
+pub fn shell(store: &mut Store, project: &str, env_name: &str, shell: &Shell, say: Say) -> Result<i32> {
+    let d = &store.docker(project)?;
+    let env = store.env(project, env_name)?.clone();
+    if env.protected && !shell.confirmed {
+        bail!("{env_name} is protected, so a person has to type its name to open a shell there");
+    }
+    if shell.secrets && !shell.confirmed {
+        bail!("a person has to type {env_name} to give the shell its secrets");
+    }
+    let name = shell.app;
+    if !store.project(project)?.apps.contains_key(name) {
+        bail!("{project} has no app \"{name}\". Known: {}", list(store.project(project)?.apps.keys()));
+    }
+    let live = current(store, project).is_ok_and(|c| c == env_name);
+    let plan = plan(store, project, env_name, &if live { now_with(store.project(project)?, name) } else { Choice::default() })?;
+    let (app, all) = plan.apps.get(name).context("app")?;
+    let (held, values) = if shell.secrets { (Values::new(), all.clone()) } else { without_secrets(store, project, env_name, name, all)? };
+    if install(store, project, name, app, say)? {
+        due_again(store, project, &[name.to_string()].into())?;
+    }
+    let limit = power::limit(store, project, shell.heavy, shell.limited);
+    if let Some(limit) = &limit {
+        say(&limit.said());
+    }
+    if !held.is_empty() {
+        say(&format!("without your secrets ({}). forge shell {project} {name} {env_name} --secrets gives them", list(held.keys())));
+    }
+    if !live {
+        say(&format!("{project} isn't running in {env_name}, so its databases aren't there"));
+    }
+    let mut args: Vec<String> = ["run", "-it", "--rm"].map(String::from).to_vec();
+    args.extend(labels(project, env_name, "shell", name));
+    args.extend(limits_with(app.memory.as_deref().unwrap_or("4g"), limit.as_ref()));
+    args.extend(workspace(store, project, name, app)?);
+    if live {
+        args.extend(["--network".into(), format!("container:{}", pod_name(project)), "--mount".into(), format!("type=volume,source={}-aws,target=/aws,readonly", pod_name(project))]);
+    }
+    args.extend(values.keys().flat_map(|k| ["-e".to_string(), k.clone()]));
+    args.extend([app.image.clone(), "sh".into(), "-c".into(), "command -v bash >/dev/null 2>&1 && exec bash -l; exec sh -l".into()]);
+    Ok(d.interactive(&args, &values)?.code().unwrap_or(1))
+}
+
+/// What one running part of a project takes now.
+#[derive(Serialize, Debug)]
+pub struct PartUsage {
+    pub part: String,
+    /// app, service, tunnel, task, shell…
+    pub role: String,
+    /// Percent of one processor.
+    pub cpu: f64,
+    pub memory: String,
+    /// Why it was started with limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limited: Option<String>,
+}
+
+/// CPU and memory of a project's running containers, in one look at Docker.
+pub fn usage(store: &Store, project: &str) -> Result<Vec<PartUsage>> {
+    let d = store.docker(project)?;
+    let running: Vec<Container> = d.containers(Some(project))?.into_iter().filter(|c| c.running && c.role != "pod").collect();
+    let stats = d.stats(&running.iter().map(|c| c.name.clone()).collect::<Vec<_>>())?;
+    Ok(running
+        .into_iter()
+        .filter_map(|c| {
+            let now = stats.iter().find(|u| u.name == c.name)?;
+            Some(PartUsage { part: c.part, role: c.role, cpu: now.cpu, memory: now.memory.clone(), limited: Some(c.limited).filter(|l| !l.is_empty()) })
+        })
+        .collect())
 }
 
 pub fn volumes(d: &Docker, prefix: &str) -> Result<Vec<String>> {
@@ -1050,13 +1332,23 @@ pub fn save(store: &mut Store, project: &str, env_name: &str, name: &str) -> Res
     crate::model::check_name("restore point", name)?;
     let id = store.env(project, env_name)?.id.clone();
     let _busy = lock_named(&store.dir, project)?;
+    let saved = format!("fg-save-{project}-{id}-{name}-");
+    if !of_services(d, &saved)?.is_empty() {
+        bail!("there is a restore point \"{name}\" of {env_name} already. Choose another name.");
+    }
     if current(store, project).is_ok_and(|c| c == env_name) {
         clear(store, project)?;
     }
     let data = format!("fg-data-{project}-{id}-");
     let found = of_services(d, &data)?;
     for volume in &found {
-        copy_volume(d, volume, &format!("fg-save-{project}-{id}-{name}-{}", &volume[data.len()..]))?;
+        if let Err(error) = copy_volume(d, volume, &format!("{saved}{}", &volume[data.len()..])) {
+            // Half a restore point would only keep the name taken.
+            for half in of_services(d, &saved).unwrap_or_default() {
+                d.run(&["volume", "rm", &half]).ok();
+            }
+            return Err(error);
+        }
     }
     if found.is_empty() {
         bail!("{env_name} has no local data yet");
@@ -1111,6 +1403,83 @@ mod tests {
         assert_eq!(mask("hunter2222 https://hooks.example/T0/B0 f3a9c1d27b6e4a5f8c0d1e2f us-east-2 db.example.com", &v), "[DB_PWD] [SLACK_WEBHOOK_URL] [ACCOUNT] us-east-2 db.example.com");
         assert_eq!(mask("BBBBsecretline2", &v), "[SIGNER_PRIVATE_PEM]");
         assert!(!mask(r#"{"k":"-----BEGIN-----\nAAAAsecretline1\nBBBBsecretline2"}"#, &v).contains("secretline"));
+        // Keys inside a longer value, and a token as the login of an address.
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let azure = "DefaultEndpointsProtocol=https;AccountName=shop;AccountKey=c2VjcmV0;EndpointSuffix=core.windows.net";
+        let v = values(&[("AZURE_STORAGE_CONNECTION_STRING", azure), ("BLOBS", &azure.replace("shop", "other")), ("REPO_URL", &format!("https://{token}@github.com/a/b")), ("DOCS_URL", "https://cdn.example.com/npm/docs@3"), ("LOCAL_URL", "postgres://forge@localhost/app")]);
+        for (name, value) in &v {
+            assert_eq!(mask(value, &v) != *value, ["AZURE_STORAGE_CONNECTION_STRING", "BLOBS", "REPO_URL"].contains(&name.as_str()), "{name}");
+        }
+        assert_eq!(mask(&format!("cloning {token}"), &v), "cloning [REPO_URL]");
+        assert!(!mask(&format!("https://{token}:x-oauth-basic@github.com"), &values(&[("GIT", &format!("https://{token}:x-oauth-basic@github.com"))])).contains("ghp_"));
+    }
+
+    fn up(role: &str, part: &str) -> Container {
+        Container { name: part.into(), project: "shop".into(), env: "demo".into(), role: role.into(), part: part.into(), running: true, status: String::new(), ports: String::new(), until: None, real: false, limited: String::new() }
+    }
+
+    #[test]
+    fn what_runs_counts_when_the_settings_changed() {
+        let tunnel = crate::model::Tunnel { port: 5432, target: "i-1".into(), host: "h".into(), remote_port: 5432 };
+        let mut env = Env { tunnels: [("db".to_string(), tunnel)].into(), ..Default::default() };
+        let pod = Container { real: true, ..up("pod", "") };
+        let running = [pod.clone(), up("tunnel", "db")];
+        assert!(left_over(&running, "demo", &env, &["tunnel db".into()]).is_empty());
+        // Gone from the settings, but still open: also beside something else that is real.
+        env.tunnels.clear();
+        assert_eq!(left_over(&running, "demo", &env, &["AWS".into()]), ["tunnel db"]);
+        assert!(left_over(std::slice::from_ref(&pod), "demo", &env, &["AWS".into()]).is_empty());
+        let left = left_over(std::slice::from_ref(&pod), "demo", &env, &[]);
+        assert_eq!(left, ["real services since its last start"]);
+        assert!(unchanged("shop", "demo", &left).is_err() && unchanged("shop", "demo", &[]).is_ok());
+        assert!(left_over(&[pod], "other", &env, &[]).is_empty() && left_over(&[up("pod", "")], "demo", &env, &[]).is_empty());
+    }
+
+    /// A store with one project "shop" that has one app, "api".
+    fn shop(name: &str, project: serde_json::Value) -> Store {
+        let dir = std::env::temp_dir().join(format!("forge-run-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut project = project;
+        project["root"] = serde_json::json!(dir);
+        let state = serde_json::json!({"projects": {"shop": project}});
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        Store { dir, state: serde_json::from_value(state).unwrap(), vault: vault::Vault::with_key(&"07".repeat(32)).unwrap() }
+    }
+
+    #[test]
+    fn real_services_count_whatever_the_apps_say_they_need() {
+        let mut s = shop("real", serde_json::json!({"apps": {"api": {"dir": ".", "run": "npm run dev"}}, "envs": {"demo": {"id": "aa"}}}));
+        let linked = |s: &mut Store| plan(s, "shop", "demo", &Choice::default()).unwrap().linked(s.env("shop", "demo").unwrap());
+        let real = |s: &mut Store| { let plan = plan(s, "shop", "demo", &Choice::default()).unwrap(); (plan.real(s.env("shop", "demo").unwrap()), guard(&plan).is_ok() && plan.only_local("api").is_ok()) };
+        assert_eq!(real(&mut s), (vec![], true));
+        s.change(|s, v| { s.env_mut("shop", "demo")?.set(v, "api", "OPENSEARCH_URL", "https://search.example.com")?; s.env_mut("shop", "demo")?.set(v, "api", "SMTP_HOST", "localhost") }).unwrap();
+        assert_eq!(real(&mut s), (vec!["opensearch".to_string()], true));
+        // Running apart keeps nobody from that one, so an agent's commands stay beside the local database.
+        assert!(linked(&mut s).is_empty());
+        s.change(|s, _| { s.env_mut("shop", "demo")?.services.insert("postgres".into(), Place::Remote); s.projects.get_mut("shop").unwrap().apps.get_mut("api").unwrap().run_changes_database = true; Ok(()) }).unwrap();
+        assert_eq!(real(&mut s), (vec!["opensearch".to_string(), "postgres".into()], false));
+        assert_eq!(linked(&mut s), ["postgres"]);
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    #[test]
+    fn a_yes_to_a_risky_step_is_for_its_command_only() {
+        let mut s = shop("steps", serde_json::json!({"apps": {"api": {"dir": ".", "run": "npm run dev"}}, "init": [
+            {"name": "Reset", "app": "api", "command": "npm run db:reset", "risky": true}, {"name": "Gen", "app": "api", "command": "npm run gen", "agent": true}, {"name": "Mine", "app": "api", "command": "npm run gen"}]}));
+        let p = s.project("shop").unwrap().clone();
+        let plan = Plan { apps: [("api".to_string(), (App::default(), Values::new()))].into(), ..Default::default() };
+        let risky = risky_due(&p, &plan);
+        assert_eq!(risky.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Reset"]);
+        let mut allow = |step: Step, agreed: &[Step]| allow_risky(&mut s, "shop", "demo", vec![step], &mut agreed.to_vec());
+        assert!(allow(risky[0].clone(), &risky).is_ok());
+        assert!(allow(risky[0].clone(), &[]).unwrap_err().to_string().contains("say yes"));
+        let other = Step { command: "git push --force".into(), ..risky[0].clone() };
+        assert!(allow(other, &risky).unwrap_err().to_string().contains("changed since"));
+        // The script of an agent's step does something else by now. What a person wrote is as they marked it.
+        std::fs::write(p.root.join("package.json"), r#"{"scripts": {"gen": "tsc && git push"}}"#).unwrap();
+        assert_eq!(risky_due(&p, &plan).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Reset", "Gen"]);
+        std::fs::remove_dir_all(&s.dir).unwrap();
     }
 
     #[test]
@@ -1130,7 +1499,7 @@ mod tests {
     #[test]
     fn migrations_never_run_against_a_remote_database() {
         let app = App { run: "npm start".into(), run_changes_database: true, needs: vec!["postgres".into()], ..Default::default() };
-        let mut plan = Plan { apps: [("api".to_string(), (app, Values::new()))].into(), local: vec![], remote: vec!["postgres".into()], password: String::new(), tunnels: vec![] };
+        let mut plan = Plan { apps: [("api".to_string(), (app, Values::new()))].into(), remote: vec!["postgres".into()], ..Default::default() };
         assert!(guard(&plan).unwrap_err().to_string().contains("Nothing was started"));
         plan.remote = vec!["redis".into()];
         assert!(guard(&plan).is_ok());
@@ -1155,12 +1524,21 @@ mod tests {
         assert_eq!(choose(&p, &web, false, ["api"].into_iter()).only, ["web"]);
         assert_eq!(choose(&p, &Options { restart: true, ..Default::default() }, true, ["api"].into_iter()).only, ["api"]);
         assert_eq!(choose(&p, &Options::default(), true, ["api"].into_iter()), Choice::default());
+
+        // The set-up steps of what joins count too, and nothing does when all of it runs already.
+        let running = [up("pod", ""), up("app", "api")];
+        let look = |env: &str, options: &Options| { let (choice, same) = ahead(&p, env, options, &running); (choice.only, same) };
+        assert_eq!(look("demo", &web), (vec!["web".to_string(), "api".into()], false));
+        assert_eq!(look("other", &web), (vec!["web".to_string()], false));
+        let api = Options { only: vec!["api".into()], commands: p.now.commands.clone(), ..Default::default() };
+        assert_eq!(look("demo", &api), (vec!["api".to_string()], true));
+        assert!(!look("demo", &Options { restart: true, ..api }).1 && !look("demo", &Options::default()).1);
     }
 
     #[test]
     fn two_apps_on_one_port_are_refused() {
         let app = |port| (App { port, ..Default::default() }, Values::new());
-        let plan = Plan { apps: [("a".to_string(), app(3000)), ("b".to_string(), app(3000))].into(), local: vec![], remote: vec![], password: String::new(), tunnels: vec![] };
+        let plan = Plan { apps: [("a".to_string(), app(3000)), ("b".to_string(), app(3000))].into(), ..Default::default() };
         assert!(ports(&plan, &Env::default()).is_err());
     }
 }

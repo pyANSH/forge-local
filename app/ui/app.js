@@ -115,6 +115,7 @@ function dialog(title, { text = [], fields = [], yes = "OK", wide = false, only 
     d.append(form);
     document.body.append(d);
     d.showModal();
+    sheet?.front();
   });
 }
 
@@ -124,6 +125,74 @@ async function typed(name, title, text, yes) {
   if (!a) return null;
   if (a.name.trim() !== name) { toast("The name doesn't match, so nothing was done."); return null; }
   return { confirm: name };
+}
+
+// ---- questions: what a command on the computer on screen waits for ----
+
+let questions = []; // the oldest first. An older Forge asks at its terminal.
+const answered = new Set(); // by their numbers
+let sheet = null; // the one on screen: { id, close, front }
+
+/** Over every page and every dialog; a dialog that was being filled in is still there afterwards. */
+function showQuestion() {
+  const open = questions.filter((q) => !answered.has(q.id));
+  // The one that is being read stays, whatever else comes.
+  const q = open.find((x) => x.id === sheet?.id) ?? open[0];
+  if (q?.id === sheet?.id) return;
+  sheet?.close();
+  sheet = null;
+  if (!q) return;
+  const from = at.computer;
+  const word = q.typed && h("input", { autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: () => ready() });
+  // Never the default: no key presses it, and a tap that was meant for the page before comes too early.
+  const allow = h("button", { class: `b ${q.danger ? "danger" : "main"}`, type: "button", disabled: true, onkeydown: noKeys, onkeyup: noKeys, onclick: () => answer(q, true, from, word?.value.trim()) }, "Allow");
+  let early = true;
+  const ready = () => { allow.disabled = early || (word && word.value.trim() !== q.typed); };
+  setTimeout(() => { early = false; ready(); }, 1000);
+  const name = computers.computers.find((c) => c.key === from)?.name ?? "this computer";
+  const d = h("dialog", { class: "ask", "aria-label": q.title, oncancel: (e) => e.preventDefault(), onclose: () => { if (d.open) return; d.remove(); if (sheet?.id === q.id) sheet = null; } },
+    // It has the focus first, so no keyboard comes up and nothing is chosen.
+    h("h2", { tabindex: "-1", autofocus: true }, q.title),
+    h("div", { class: "text" }, said(q.text), h("p", { class: "soft small" }, `Asked by a command in a terminal on ${name}. It may be you or a coding agent:`), h("pre", {}, q.by)),
+    word && h("label", {}, h("span", {}, `Type ${q.typed} to confirm`), word),
+    h("div", { class: "buttons" }, open.length > 1 && h("span", { class: "soft small grow" }, `${open.length - 1} more after this`), h("button", { class: "b", type: "button", onclick: () => answer(q, false, from) }, "Deny"), allow));
+  sheet = { id: q.id, close: () => d.close(), front: () => { d.close(); d.showModal(); } };
+  document.body.append(d);
+  d.showModal();
+}
+const noKeys = (e) => { if (e.key === "Enter" || e.key === " ") e.preventDefault(); };
+
+/** Forge's own sentences as they are, and what they quote, which is four spaces in, as code. Nothing in it is a link. */
+function said(text) {
+  const parts = [];
+  for (const line of text.split("\n")) {
+    const code = line.startsWith("    ");
+    if (parts.at(-1)?.code !== code) parts.push({ code, lines: [] });
+    parts.at(-1).lines.push(code ? line.slice(4) : line);
+  }
+  return parts.map(({ code, lines }) => h(code ? "pre" : "p", {}, lines.join("\n")));
+}
+
+async function answer(q, yes, computer, typed) {
+  answered.add(q.id);
+  showQuestion();
+  try {
+    await ask("approve", { id: q.id, yes, ...(yes && q.typed ? { typed } : {}) }, computer);
+    toast(yes ? "Allowed" : "Denied");
+  } catch (e) {
+    toast(String(e));
+    // It comes back with the next look, if it still waits there.
+    questions = questions.filter((x) => x.id !== q.id);
+    answered.delete(q.id);
+  }
+  lookForQuestions();
+}
+async function lookForQuestions() {
+  const { computer } = at;
+  const found = await ask("approvals").catch(() => null);
+  if (!found || computer !== at.computer) return;
+  questions = found;
+  showQuestion();
 }
 
 // ---- moving around ----
@@ -150,6 +219,9 @@ function visit(page, more) {
 }
 
 let detail = null; // the open project: { info, status }
+let bypass = null; // bypass mode of the computer on screen: { on, until }. An older Forge knows none.
+let activity = null; // what it let through, in the settings
+const NEWEST = 100; // of these are shown here
 let trouble = null;
 let logText = null;
 
@@ -157,18 +229,24 @@ async function refresh() {
   const { computer, project, page } = at;
   try {
     if (at.phone && !computer) { overview = null; draw(); return; }
-    const all = await ask("overview");
+    const [all, by, act] = await Promise.all([ask("overview"), ask("bypass").catch(() => null), page === "settings" ? ask("activity", { limit: NEWEST + 1 }).catch(() => null) : null]);
     let next = null;
     if (page === "project" && all.projects.some((p) => p.project === project)) {
-      const [info, status] = await Promise.all([ask("project", { project }), ask("status", { project })]);
-      next = { info, status };
+      // What the parts take, and whether heavy work is limited now. An older Forge knows neither.
+      const maybe = (op) => ask(op, { project }).catch(() => null);
+      const [info, status, usage, limits] = await Promise.all([ask("project", { project }), ask("status", { project }), at.tab === "overview" ? maybe("usage") : null, maybe("limits")]);
+      next = { info, status, usage: status.environment !== "not running" ? usage : null, limits };
       if (at.tab === "logs") await readLog(status);
     }
     if (computer !== at.computer || project !== at.project || page !== at.page) return;
     trouble = null;
-    const same = drawn === JSON.stringify([all, next, logText]);
+    questions = all.approvals ?? [];
+    showQuestion();
+    const same = drawn === JSON.stringify([all, next, logText, by, act]);
     overview = all;
     detail = next;
+    bypass = by;
+    activity = act;
     if (!same) draw();
   } catch (e) {
     if (computer !== at.computer) return;
@@ -178,9 +256,10 @@ async function refresh() {
 let drawn = ""; // what the page on screen shows
 let refreshing = false;
 setInterval(async () => {
-  if (document.hidden || refreshing || document.querySelector("dialog")) return;
+  if (document.hidden || refreshing) return;
   refreshing = true;
-  await refresh();
+  // The page behind a dialog stays as it is, but a question still comes up.
+  await (document.querySelector("dialog:not(.ask)") ? lookForQuestions() : refresh());
   refreshing = false;
 }, 3000);
 document.addEventListener("visibilitychange", () => document.hidden || refresh());
@@ -195,14 +274,14 @@ async function reloadComputers() {
 function draw() {
   // Don't pull a field away from someone who is typing in it.
   if (main.contains(document.activeElement) && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
-  drawn = JSON.stringify([overview, detail, logText]);
+  drawn = JSON.stringify([overview, detail, logText, bypass, activity]);
   const open = new Set([...main.querySelectorAll("details[open]")].map((d) => d.dataset.name));
   const focus = document.activeElement?.dataset?.focus;
   drawSide();
   const page = { home: homePage, project: projectPage, devices: devicesPage, settings: settingsPage }[at.page]();
   const old = main.querySelector(".log");
   const place = old && old.scrollTop + old.clientHeight < old.scrollHeight - 8 ? old.scrollTop : null;
-  main.replaceChildren(...[page].flat().filter(Boolean));
+  main.replaceChildren(...[bypassBanner(), page].flat(Infinity).filter(Boolean));
   const log = main.querySelector(".log");
   if (log) log.scrollTop = place ?? log.scrollHeight; // stays at the newest line, unless someone scrolled up to read
   main.querySelectorAll("details").forEach((d) => { if (open.has(d.dataset.name)) d.open = true; });
@@ -278,8 +357,33 @@ const olderCard = () => h("div", { class: "card" }, h("h2", {}, `An older Forge 
   button("Move them here", quietly(async () => { const moved = await own("move_from_wsl", { distribution: older[0] }); older = []; toast(`Moved ${moved.join(", ")}`); await refresh(); }), "main"));
 
 const start = (project, env, isProtected, more = {}) => press(project, "start", env, isProtected, more);
-/** Does something in an environment with one press, after the typed name when it is protected. */
+/** What of a press may push, undo, delete or deploy, by the project on screen: [name, what it runs]. */
+function riskyOf(project, op, env, more) {
+  const { info, status } = detail ?? {};
+  if (!info || info.project !== project) return [];
+  // As the start itself does it: what runs in that environment already joins in, and a restart keeps to it.
+  const joined = status.environment === env ? status.apps.map((a) => a.app) : [];
+  const keeps = joined.length && (op === "init" || more.restart);
+  const steps = (only = []) => (info.init ?? []).filter((s) => s.risky && (op === "init" || s.due) && (joined.includes(s.app) || only.includes(s.app) || (!only.length && !keeps))).map((s) => [s.name, `${s.command} in ${s.app}`]);
+  if (op === "start" || op === "init") return steps(more.only);
+  if (op !== "press") return [];
+  if (more.name) {
+    const b = info.buttons?.find((x) => x.name === more.name);
+    return b ? [...(b.risky ? [[b.name, b.command ? `${b.command} in ${b.app}` : `starts ${b.start.join(", ")}`]] : []), ...(b.command ? [] : steps(b.start))] : [];
+  }
+  const s = info.apps.find((a) => a.app === more.app)?.scripts?.find((x) => x.name === more.script);
+  return s ? [...(s.risky || s.careful ? [[s.name, `${s.text} in ${more.app}`]] : []), ...(s.serves ? steps([more.app]) : [])] : [];
+}
+
+/** Does something in an environment with one press, after the typed name when it is protected. What may push, undo,
+ * delete or deploy is said first, and runs only after a yes. */
 async function press(project, op, env, isProtected, more = {}) {
+  const risky = riskyOf(project, op, env, more);
+  if (risky.length) {
+    const yes = await dialog(risky.length === 1 ? `Run ${risky[0][0]}?` : "Run these?", { text: ["It may push, undo, delete or deploy, so Forge asks every time.", h("pre", {}, risky.map(([n, c]) => `${n}: ${c}`).join("\n"))], yes: "Run it" });
+    if (!yes) return;
+    more = { ...more, confirm_risky: true };
+  }
   let confirm = {};
   if (isProtected) {
     confirm = await typed(env, `${env} is protected`, "It is connected to something that matters. Forge starts it only when a person says so.", "Start");
@@ -300,28 +404,34 @@ function buttonsCard(info, env, can) {
   const go = (more) => press(name, "press", env.env, env.protected, more);
   const does = (b) => (b.command ? `${b.command} in ${b.app}` : `Starts ${b.start.map((a) => (b.commands?.[a] ? `${a} with ${b.commands[a]}` : a)).join(", ")}`);
   return h("div", { class: "card" }, h("h2", {}, "Buttons"), h("p", { class: "soft small" }, "Start a server, a group or a command with one press."),
-    info.buttons.map((b) => h("div", { class: "row" }, h("div", { class: "grow" }, h("div", { class: "name" }, b.name, b.agent && badge("Made for you")), h("div", { class: "state" }, [b.about, does(b)].filter(Boolean).join(" · "))),
-      button("Edit", () => editButton(info, b, true), "ghost"), can && env && button(b.command ? "Run" : "Start", () => go({ name: b.name }), "main", "play"))),
+    info.buttons.map((b) => h("div", { class: "row" }, h("div", { class: "grow" }, h("div", { class: "name" }, b.name, marks(b)), h("div", { class: "state" }, [b.about, does(b)].filter(Boolean).join(" · "))),
+      button("Edit", () => editButton(info, b, true), "ghost"), can && env && b.heavy && button(b.command ? "Run limited" : "Start limited", () => go({ name: b.name, limited: true }), "ghost"), can && env && button(b.command ? "Run" : "Start", () => go({ name: b.name }), "main", "play"))),
     !info.buttons.length && h("p", { class: "soft" }, "None yet. An agent can read the project and make the ones you need, or make one yourself."),
     h("div", { class: "buttons", style: "margin-top:10px" }, button("Let an agent set them up", () => toAgent(name, env?.env, null), info.buttons.length ? "" : "main"),
       button("New start button", () => editButton(info, { start: info.apps.map((a) => a.app) }), "ghost", "plus"), button("New command button", () => editButton(info, { app: info.apps[0]?.app, command: " " }), "ghost", "plus")),
-    info.apps.filter((a) => a.scripts?.length).map((a) => [h("div", { class: "soft small", style: "margin-top:12px" }, `Scripts of ${a.app}`), h("ul", { class: "names mono" }, a.scripts.map((s) => h("li", {}, h("button", { type: "button", title: s.text, disabled: !can || !env, "data-focus": `script ${a.app} ${s.name}`, onclick: async () => { if (!s.careful || env.protected || await dialog(`Run ${s.name}?`, { text: ["It may change something that can't be undone. It runs:", h("pre", {}, s.text)], yes: "Run it" })) go({ app: a.app, script: s.name }); } }, s.name))))]),
+    info.apps.filter((a) => a.scripts?.length).map((a) => [h("div", { class: "soft small", style: "margin-top:12px" }, `Scripts of ${a.app}`), h("ul", { class: "names mono" }, a.scripts.map((s) => h("li", {}, h("button", { type: "button", title: s.text, disabled: !can || !env, "data-focus": `script ${a.app} ${s.name}`, onclick: () => go({ app: a.app, script: s.name }) }, s.name))))]),
     !env && h("p", { class: "soft small" }, "Create an environment first, below."));
 }
+
+/** Small marks on a button or a step: who made it, and what it does to the computer and beyond. */
+const marks = (x) => [x.agent && badge("Made for you"), x.heavy && badge("Heavy"), x.risky && badge("Risky", "wrong")];
+const HEAVY = "Heavy: it works the computer hard, like a build. Limited while the computer saves power or a game runs";
+const RISKY = "Risky: it may push, undo, delete or deploy. You say yes every time, and agents can't run it";
 
 async function editButton(info, b, old) {
   const project = info.project;
   const runs = b.command != null;
   const text = runs ? (b.agent ? "An agent wrote this command, so it runs without your secrets. When you save it here it becomes yours and gets them." : "It runs once and ends, with the code and variables of the app.") : "These apps start together. What runs already keeps running.";
-  const gone = () => { document.querySelector("dialog").dispatchEvent(new Event("cancel")); quietly(async () => { await ask("button_remove", { project, name: b.name }); toast("Deleted"); await refresh(); })(); };
+  const gone = () => { document.querySelector("dialog:not(.ask)").dispatchEvent(new Event("cancel")); quietly(async () => { await ask("button_remove", { project, name: b.name }); toast("Deleted"); await refresh(); })(); };
   const a = await dialog(old ? `Edit ${b.name}` : "New button", { text: [text, old && h("p", {}, button("Delete this button", gone, "bad"))], yes: "Save", fields: [
     ["name", "Name", "text", b.name], ["about", "What it does (optional)", "text", b.about],
     ...(runs ? [["app", "In", info.apps.map((x) => [x.app, x.app]), b.app], ["command", "Command, for example npm run build", "text", b.command.trim()]]
       : info.apps.flatMap((x) => [[`start ${x.app}`, `Start ${x.app}`, "check", b.start.includes(x.app)], [`with ${x.app}`, `Command for ${x.app}, when it isn't ${x.run}`, "text", b.commands?.[x.app]]])),
+    ["heavy", HEAVY, "check", b.heavy], ["risky", RISKY, "check", b.risky],
   ] });
   if (!a) return;
   const start = info.apps.map((x) => x.app).filter((x) => a[`start ${x}`]);
-  const made = runs ? { about: a.about.trim(), app: a.app, command: a.command.trim() } : { about: a.about.trim(), start, commands: Object.fromEntries(start.map((x) => [x, a[`with ${x}`].trim()]).filter(([, c]) => c)) };
+  const made = { ...(runs ? { about: a.about.trim(), app: a.app, command: a.command.trim() } : { about: a.about.trim(), start, commands: Object.fromEntries(start.map((x) => [x, a[`with ${x}`].trim()]).filter(([, c]) => c)) }), heavy: a.heavy, risky: a.risky };
   await quietly(async () => { await ask("button_set", { project, name: a.name.trim(), button: made, instead_of: old ? b.name : null }); toast("Saved"); await refresh(); })();
 }
 
@@ -354,10 +464,13 @@ function projectPage() {
   const front = running && frontOf(status.apps);
   const broken = running && status.apps.some((a) => a.problem);
   const begin = (env, more) => start(name, env, known(env)?.protected, more);
+  // Heavy work is held small now; what runs as usual stays so.
+  const l = detail.limits;
+  const why = l && (l.power_saver && l.limits.power_saver ? "power saver is on" : l.gaming === true && l.limits.gaming ? "Orbit gaming mode is on" : null);
   const pages = { overview: overviewTab, logs: logsTab, environments: () => (at.env ? envPage() : environmentsTab(info, running, begin)), sharing: sharingTab, about: aboutTab };
   return [
     crumb,
-    h("div", { class: "top" }, h("div", {}, h("h1", {}, name, doing ? badge("Working", "warn") : running ? badge(broken ? "Has a problem" : "Running", broken ? "wrong" : "on") : badge("Stopped")), h("div", { class: "state" }, [running, short(info.folder)].filter(Boolean).join(" · "))),
+    h("div", { class: "top" }, h("div", {}, h("h1", {}, name, doing ? badge("Working", "warn") : running ? badge(broken ? "Has a problem" : "Running", broken ? "wrong" : "on") : badge("Stopped"), why && badge(`Limited: ${why}`, "warn")), h("div", { class: "state" }, [running, short(info.folder)].filter(Boolean).join(" · "))),
       !doing && front && button("Open", () => openApp(name, front), "main", "open"),
       !doing && running && button("Restart", () => begin(running, { restart: true }), "", "restart"),
       !doing && running && button("Stop", quietly(() => work(name, "stop")), "", "stop"),
@@ -371,6 +484,10 @@ function projectPage() {
 
 function overviewTab(info, status, running, pick, begin) {
   const name = info.project;
+  const used = (app) => {
+    const u = detail.usage?.find((x) => x.role === "app" && x.part === app);
+    return u && `${Math.round(u.cpu)}% CPU · ${u.memory.split(" / ")[0].replace(/([\d.]+)\s*([A-Za-z])/, "$1 $2")}`;
+  };
   const see = (part) => { at.tab = "logs"; at.part = part; logText = null; draw(); refresh(); };
   // A group runs without the others.
   const apps = [...status.apps, ...info.apps.filter((a) => !status.apps.some((s) => s.app === a.app)).map((a) => ({ app: a.app, state: "stopped" }))];
@@ -378,7 +495,7 @@ function overviewTab(info, status, running, pick, begin) {
   const can = !busy();
   return [
     h("div", { class: "card" }, h("h2", {}, "Apps"), apps.map((a) => h("div", { class: "row" }, icon(a.state === "stopped" ? "" : a.state === "running" ? "on" : a.state === "starting" ? "wait" : "wrong"),
-      h("div", { class: "grow" }, h("div", { class: "name" }, a.app, a.state !== "stopped" && badge(a.state, a.problem ? "wrong" : a.state === "running" ? "on" : "warn")), h("div", { class: "state" }, [a.address && !at.computer && a.address.replace("http://", ""), ((x) => (a.state !== "stopped" && x?.now) || x?.run)(info.apps.find((x) => x.app === a.app))].filter(Boolean).join(" · ")), a.problem && [h("pre", {}, a.problem), button("Let an agent fix it", () => toAgent(name, running, `${a.app} stopped with an error:\n${a.problem}`), "main")]),
+      h("div", { class: "grow" }, h("div", { class: "name" }, a.app, a.state !== "stopped" && badge(a.state, a.problem ? "wrong" : a.state === "running" ? "on" : "warn"), a.state !== "stopped" && used(a.app) && badge(used(a.app)), a.limited && badge("Limited", "warn")), h("div", { class: "state" }, [a.address && !at.computer && a.address.replace("http://", ""), ((x) => (a.state !== "stopped" && x?.now) || x?.run)(info.apps.find((x) => x.app === a.app)), a.limited && `limited: ${a.limited}`].filter(Boolean).join(" · ")), a.problem && [h("pre", {}, a.problem), button("Let an agent fix it", () => toAgent(name, running, `${a.app} stopped with an error:\n${a.problem}`), "main")]),
       a.address && button("Open", () => openApp(name, a), "", "open"), a.state !== "stopped" && button("Logs", () => see(a.app)), a.state === "stopped" && can && env && button("Start", () => press(name, "start", env.env, env.protected, { only: [a.app] }), "", "play")))),
     buttonsCard(info, env, can),
     running && status.services.length > 0 && h("div", { class: "card" }, h("h2", {}, "Databases and services"), status.services.map((s) => { const [service, rest] = s.split(/: (.*)/); return h("div", { class: "row" }, icon(/stopped/.test(rest) ? "wrong" : "on"), h("div", { class: "grow" }, h("div", { class: "name" }, service), h("div", { class: "state" }, rest)), !/tunnel/.test(rest) && button("Logs", () => see(service))); })),
@@ -436,11 +553,11 @@ function aboutTab(info) {
       info.apps.map((a) => h("div", { class: "row" }, h("div", { class: "grow" }, h("div", { class: "name" }, a.app), h("div", { class: "state" }, h("code", {}, a.run), a.needs.length ? ` · needs ${a.needs.join(", ")}` : "")))),
       h("div", { style: "margin-top:12px" }, button("Look for apps again", quietly(async () => { await work(name, "add", { path: info.folder, name, apps: info.apps.map((a) => a.app) }); toast("Up to date"); }), "", "restart"))),
     info.init && h("div", { class: "card" }, h("h2", {}, "After a fresh clone"), h("p", { class: "soft small" }, "Steps that run by themselves before a start, when what they make is missing. Packages are installed anyway."),
-      info.init.map((s) => h("div", { class: "row" }, h("div", { class: "grow" }, h("div", { class: "name" }, s.name), h("div", { class: "state" }, h("code", {}, s.command), ` in ${s.app}`)), badge(s.due ? "Runs at the next start" : "Done", s.due ? "warn" : "on"))),
+      info.init.map((s) => h("div", { class: "row" }, h("div", { class: "grow" }, h("div", { class: "name" }, s.name, marks({ heavy: s.heavy, risky: s.risky })), h("div", { class: "state" }, h("code", {}, s.command), ` in ${s.app}`)), badge(s.due ? "Runs at the next start" : "Done", s.due ? "warn" : "on"))),
       h("div", { class: "buttons", style: "margin-top:10px" }, button("Let an agent work it out", () => toAgent(name, info.envs.find((e) => !e.protected)?.env, null)))),
     info.init && !busy() && h("div", { class: "card" }, h("div", { class: "row", style: "padding:0" }, h("div", { class: "grow" }, h("div", { class: "name" }, "Free disk space"), h("div", { class: "state" }, "Deletes packages, build output and caches. The next start brings them back.")), button("Clean up", () => clean(name)))),
     h("div", { class: "card" }, h("div", { class: "row", style: "padding:0" }, h("div", { class: "grow" }, h("div", { class: "name" }, "Remove from Forge"), h("div", { class: "state" }, "Forge forgets the project and its variables. The folder and its code stay where they are.")),
-      button("Remove", quietly(async () => { const c = await typed(name, `Remove ${name}`, "Forge forgets the project and deletes the variables saved for all of its environments. Its folder and local data stay.", "Remove"); if (c) { await ask("remove", { project: name, ...c }); visit("home"); } }), "bad"))),
+      button("Remove", quietly(async () => { const c = await typed(name, `Remove ${name}`, `Forge forgets the project and deletes the variables saved for all of its environments. Its folder and local data stay.${(info.vaulted ?? []).length ? ` These .env files are only in Forge and are deleted with it: ${info.vaulted.map((v) => v.path).join(", ")}. To keep them, put them back first.` : ""}`, "Remove"); if (c) { await ask("remove", { project: name, ...c }); visit("home"); } }), "bad"))),
   ];
 }
 const summary = (e) => {
@@ -462,8 +579,11 @@ function envPage() {
     h("div", { class: "card" }, h("h2", {}, "Variables"),
       groups.length ? groups.map(([app, label, list]) => [h("div", { class: "soft small" }, label), h("ul", { class: "names mono" }, list.map((v) => h("li", {}, h("button", { type: "button", onclick: () => setVariable(change, app, v.name, appChoices) }, v.name))))]) : h("p", { class: "soft" }, "None yet. The apps use their example values and local services."),
       h("p", { class: "soft small" }, "Values are sealed. Forge never shows them again, also not here."),
-      h("div", { class: "buttons" }, button("Add one", () => setVariable(change, "*", null, appChoices), "main", "plus"),
-        button("Paste a .env file", async () => { const a = await dialog("Paste a .env file", { fields: [["app", "For", appChoices], ["text", "Content", "long"]], yes: "Save" }); if (a) { const said = await quietly(() => ask("env_import", { project, env: e.env, ...a }))(); if (said) { toast(said); refresh(); } } }))),
+      h("div", { class: "buttons" }, button("Add one", () => setVariable(change, "*", null, appChoices), "main", "plus"))),
+    h("div", { class: "card" }, h("h2", {}, "Files and the vault"), h("p", { class: "soft small" }, "A .env file in, the values out as one, or the project's own .env files sealed and out of its folder."),
+      (info.vaulted ?? []).length > 0 && h("p", { class: "soft small" }, `In the vault: ${info.vaulted.map((v) => v.env ? `${v.path} (${v.env})` : v.path).join(", ")}`),
+      h("div", { class: "buttons" }, button("Import", () => importText(project, e, appChoices)), button("Export", () => exportValues(project, e, appChoices)),
+        button("Move .env files into the vault", () => moveFiles(project)), (info.vaulted ?? []).length > 0 && button("Put files back", () => putBack(project)))),
     e.services.length > 0 && h("div", { class: "card" }, h("h2", {}, "Services"), h("p", { class: "soft small" }, "Automatic: local, unless the variables lead somewhere else."),
       e.services.map((s) => h("div", { class: "row" }, h("div", { class: "grow" }, s.service, h("div", { class: "state" }, s.place === "remote" ? "remote" : "local")),
         h("select", { "aria-label": `Where ${s.service} runs`, onchange: (x) => { const place = x.target.value; x.target.blur(); change("env_service", { service: s.service, place }); } }, [["auto", "Automatic"], ["local", "Always local"], ["remote", "Always remote"]].map(([v, t]) => h("option", { value: v, selected: v === (s.chosen ? s.place : "auto") }, t)))))),
@@ -483,8 +603,82 @@ function envPage() {
   ];
 }
 
+/** Asks which saved values that differ are replaced: a box for each, or all at once. `items`: [id, words]. Resolves with the ids, or null. */
+async function whichToReplace(text, items, yes) {
+  const all = (on) => () => document.querySelectorAll("dialog[open] label.check input").forEach((i) => { i.checked = on; });
+  const a = await dialog("Replace saved values?", { text: [text, h("div", { class: "buttons" }, button("Replace all", all(true)), button("Keep all", all(false)))], fields: items.map(([id, words]) => [`r:${id}`, `Replace ${words}`, "check"]), yes });
+  return a && items.map(([id]) => id).filter((id) => a[`r:${id}`]);
+}
+
+/** A pasted .env file, and then the values that differ from those saved. */
+const importText = quietly(async (project, e, appChoices) => {
+  const a = await dialog("Import a .env file", { text: "Values that are saved already with another value are asked about first.", fields: [["app", "For", appChoices], ["text", "Content", "long"]], yes: "Next" });
+  if (!a) return;
+  const args = { project, env: e.env, ...a };
+  const look = await ask("env_import_look", args);
+  let replace = "none";
+  if (look.conflicts.length) {
+    replace = await whichToReplace(`${look.new.length} new. These have another value in ${e.env} already. The ticked ones are replaced, the others keep the value Forge has.`, look.conflicts.map((n) => [n, n]), "Save");
+    if (!replace) return;
+  }
+  toast(await ask("env_import", { ...args, replace }));
+  await refresh();
+});
+
+/** The values as .env text, shown and copied on this phone. */
+const exportValues = quietly(async (project, e, appChoices) => {
+  const a = await dialog(`Export ${e.env}`, { text: "As .env text, with every value as it is.", fields: [["app", "For", appChoices]], yes: "Next" });
+  if (!a) return;
+  const c = e.protected ? await typed(e.env, `${e.env} is protected`, "Its values need your confirmation.", "Export") : {};
+  if (!c) return;
+  const made = await ask("env_export", { project, env: e.env, ...a, ...c });
+  await copy(made.text);
+  dialog(`${made.count} values of ${e.env}`, { text: ["It holds the real values: keep it out of git and chats.", h("pre", {}, made.text), h("div", { class: "buttons" }, button("Copy", () => copy(made.text)))], only: true, wide: true, yes: "Close" });
+});
+
+/** Moves the project's .env files into the vault: first the files, then what differs. */
+const moveFiles = quietly(async (project) => {
+  const look = await ask("env_vault_look", { project });
+  if (!look.files.length) { toast(`There are no .env files in the folder of ${project}`); return; }
+  const title = "Move .env files into the vault";
+  const list = h("pre", {}, look.files.map((f) => `${f.path}  →  ${f.env}${f.new_env ? " (new)" : ""}, ${f.apps.includes("*") ? "every app" : f.apps.join(", ")}${f.before ? ", in place of the one moved before, which is then gone" : ""}`).join("\n"));
+  if (look.tracked.length) {
+    const are = look.tracked.length === 1 ? "is" : "are";
+    dialog(title, { text: [`${look.tracked.join(", ")} ${are} in git, so the values are in its history anyway, and moving them wouldn't take them out of there. Take them out of git first (git rm --cached ${look.tracked.join(" ")}), and change the values that matter.`, list], only: true, wide: true, yes: "Close" });
+    return;
+  }
+  const differ = look.conflicts.length;
+  if (!(await dialog(title, { text: [`Their values are sealed into these environments: ${look.new} new, ${look.same} the same already${differ ? `, ${differ} with another value` : ""}. Each file is kept as it was, sealed, and then deleted from the folder.`, list], yes: differ ? "Next" : "Move", wide: true }))) return;
+  let replace = "none";
+  if (differ) {
+    replace = await whichToReplace("These have another value in Forge already. The ticked ones are replaced, the others keep the value Forge has. Then the files are moved.", look.conflicts.map((c) => [c.id, `${c.name} in ${c.env}${c.app === "*" ? "" : `, ${c.app}`}`]), "Move");
+    if (!replace) return;
+  }
+  const said = await ask("env_vault", { project, replace });
+  await refresh();
+  dialog("In the vault", { text: ["\"Put files back\" writes them into the folder again, as they were.", h("pre", {}, said.join("\n"))], only: true, wide: true });
+});
+
+/** Writes the files that were moved into the vault back into the folder. */
+const putBack = quietly(async (project) => {
+  const stored = await ask("env_revert_look", { project });
+  const there = stored.some((f) => f.there && !f.same);
+  const a = await dialog("Put files back", {
+    text: ["Written into the folder again and taken out of the vault. The values stay in Forge.", h("pre", {}, stored.map((f) => `${f.path}${f.there && !f.same ? "  (a file with other content is there now)" : ""}`).join("\n"))],
+    fields: [["current", "With the values Forge has now. The files as they were are then deleted for good", "check"], ...(there ? [["force", "Replace the files that are there now", "check"]] : [])],
+    yes: "Put back",
+  });
+  if (!a) return;
+  // The values come out, so a protected environment needs its name; with several of them, the project's.
+  const guarded = [...new Set(stored.filter((f) => f.protected).map((f) => f.env))];
+  const c = guarded.length ? await typed(guarded.length > 1 ? project : guarded[0], `${guarded.join(" and ")} ${guarded.length > 1 ? "are" : "is"} protected`, "Its values need your confirmation.", "Put back") : {};
+  if (!c) return;
+  toast((await ask("env_revert", { project, current: a.current, force: Boolean(a.force), ...c })).join(". "));
+  await refresh();
+});
+
 async function setVariable(change, app, name, apps) {
-  const a = await dialog(name ? `Replace ${name}` : "Add a variable", { fields: [...(name ? [] : [["name", "Name"], ["app", "For", apps, app]]), ["value", "Value", "password"]], text: name ? h("p", {}, button("Delete this variable", () => { document.querySelector("dialog").dispatchEvent(new Event("cancel")); change("env_unset", { app, name }, "Deleted"); }, "bad")) : [], yes: "Save" });
+  const a = await dialog(name ? `Replace ${name}` : "Add a variable", { fields: [...(name ? [] : [["name", "Name"], ["app", "For", apps, app]]), ["value", "Value", "password"]], text: name ? h("p", {}, button("Delete this variable", () => { document.querySelector("dialog:not(.ask)").dispatchEvent(new Event("cancel")); change("env_unset", { app, name }, "Deleted"); }, "bad")) : [], yes: "Save" });
   if (a) change("env_set", { app: a.app ?? app, name: (a.name ?? name).trim(), value: a.value });
 }
 
@@ -530,7 +724,7 @@ const addProject = quietly(async () => {
   for (;;) {
     const at_ = await ask("folders", { path });
     const next = await new Promise((done) => {
-      const pick = (p) => { document.querySelector("dialog")?.remove(); done({ go: p }); };
+      const pick = (p) => { document.querySelector("dialog:not(.ask)")?.remove(); done({ go: p }); };
       const name = (f) => (path ? f.split(/[/\\]/).filter(Boolean).pop() : f);
       dialog(path ? "Choose the project's folder" : "Where is the project?", { wide: true, yes: path ? "Use this folder" : "Go there", fields: [["path", "Folder, or a git address to clone", "text", at_.path]], text: h("div", { style: "max-height:44vh;overflow:auto" },
         path && h("div", { class: "row" }, button("Up", () => pick(at_.parent ?? ""))), at_.folders.map((f) => h("div", { class: "row" }, h("button", { class: "b link", type: "button", onclick: () => pick(f) }, name(f))))) }).then((a) => done(a ? { use: a.path.trim() } : null));
@@ -604,6 +798,41 @@ const clean = quietly(async (of) => {
   const end = await aside("clean", { of, ids: chosen.map((i) => i.id), ...sure });
   toast([`${end.freed} freed`, ...end.kept].join(". "));
 });
+
+// ---- bypass mode: of the computer on screen ----
+
+const clock = (at) => new Date(at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const LIFTS = ["For that time, agents may:", "• run risky commands, buttons and set-up steps (push, undo, delete, deploy)", "• press in environments connected to real services", "• run commands they wrote with the environment's variables, when they ask to run them"];
+const NEVER = ["It never lifts:", "• protected environments: their name is still typed by a person", "• migrations and seeds: still only on local databases", "• public links: still closed to real data", "• secret values: agents still see variable names only"];
+
+const setBypass = quietly(async (minutes) => {
+  bypass = await ask("bypass_set", { minutes });
+  toast(bypass.on ? `Bypass mode is on until ${clock(bypass.until)}` : "Bypass mode is off");
+  draw();
+  refresh();
+});
+const turnOnBypass = quietly(async () => {
+  const a = await dialog("Turn on bypass mode?", { wide: true, yes: "Turn on",
+    text: [h("p", { class: "soft" }, LIFTS.flatMap((l, i) => [i ? h("br") : null, l])), h("p", { class: "soft" }, NEVER.flatMap((l, i) => [i ? h("br") : null, l])), "A command that has the variables can print them, so turn it on for agents you trust with them. Everything it lets through is listed under Activity."],
+    fields: [["minutes", "For how long", [["60", "1 hour"], ["240", "4 hours"], ["1440", "24 hours"]], "60"]] });
+  if (a) await setBypass(Number(a.minutes));
+});
+
+/** Across every page while bypass mode is on. */
+const bypassBanner = () => bypass?.on && bypass.until && h("div", { class: "card banner", role: "status" },
+  h("div", { class: "row" }, h("div", { class: "grow" }, h("b", {}, `Bypass mode for agents, until ${clock(bypass.until)}`)), button("End now", () => setBypass(null))));
+
+function bypassCard() {
+  if (!bypass) return null;
+  const all = activity ?? [];
+  return [h("div", { class: "card" }, h("h2", {}, "Agents: bypass mode"),
+      h("p", { class: "soft" }, bypass.on ? `On until ${clock(bypass.until)}. Agents may do what otherwise waits for you; it ends by itself.` : "For a while you choose, agents may do what otherwise waits for you to press it."),
+      h("p", { class: "soft" }, "When a command there needs you, it asks here and in the Forge window."),
+      h("div", { class: "buttons" }, bypass.on ? button("End now", () => setBypass(null), "bad") : button("Turn on", turnOnBypass))),
+    h("div", { class: "card" }, h("h2", {}, "Activity"), h("p", { class: "soft" }, "What agents did in bypass mode, and when it was turned on or off."),
+      all.length ? all.slice(0, NEWEST).map((a) => h("div", { class: "row" }, h("div", { class: "grow" }, a.what, h("div", { class: "state" }, [clock(a.at), a.project].filter(Boolean).join(" · "))))) : h("p", { class: "soft" }, "Nothing yet."),
+      all.length > NEWEST && h("p", { class: "soft" }, `Only the newest ${NEWEST} are here. The Forge window shows them all.`))];
+}
 
 // ---- devices and settings: always about this device itself ----
 
@@ -684,7 +913,7 @@ function lookCard() {
 
 let settings = null;
 function settingsPage() {
-  const top = [h("div", { class: "top" }, h("h1", {}, "Settings")), lookCard()];
+  const top = [h("div", { class: "top" }, h("h1", {}, "Settings")), lookCard(), bypassCard()];
   if (at.phone) return top;
   if (!settings) { quietly(async () => { settings = await own("settings"); if (at.page === "settings") draw(); })(); return top; }
   const s = settings;

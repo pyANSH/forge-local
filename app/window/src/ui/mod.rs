@@ -4,6 +4,7 @@ mod data;
 mod dialog;
 mod pages;
 mod project;
+mod question;
 #[cfg(test)]
 mod raster;
 #[cfg(test)]
@@ -12,11 +13,13 @@ mod text;
 mod theme;
 
 use crate::background::Failure;
-use data::{Computers, Devices, Info, Overview, Settings, Status, read};
+use crate::choose::{Choose, Want};
+use crate::command;
+use data::{Activity, Approval, Bypass, Computers, Devices, Info, Limits, Overview, Settings, Status, Usage, read};
 use dialog::Dialog;
 use eframe::egui::{self, pos2, vec2};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -73,13 +76,27 @@ struct Shared {
     overview: Option<Arc<Overview>>,
     detail: Option<Arc<(Info, Status)>>,
     log: Option<Arc<str>>,
+    /// What the parts of the open project take now.
+    usage: Option<Arc<Vec<Usage>>>,
+    /// The limits, and whether they count now: of the open project, or of this computer in the settings.
+    limits: Option<Arc<Limits>>,
+    /// Bypass mode of the computer on screen. An older Forge knows none.
+    bypass: Option<Bypass>,
+    /// What bypass mode let through, in the settings.
+    activity: Option<Arc<Vec<Activity>>>,
     trouble: Option<String>,
     devices: Option<Devices>,
     settings: Option<Settings>,
+    /// The command `forge` in a terminal of this computer.
+    command: Option<command::Said>,
     /// WSL distributions with a Forge of their own from before.
     older: Vec<String>,
     /// What a project is doing now, by computer and project.
     jobs: HashMap<(Option<String>, String), Job>,
+    /// The questions of commands on this computer that wait for a person. None until the other half said so.
+    approvals: Option<Vec<Approval>>,
+    /// Those that were answered in this window.
+    answered: HashSet<u64>,
     toasts: Vec<(String, bool, Instant)>,
     then: Vec<Then>,
     view: Option<View>,
@@ -92,6 +109,7 @@ struct Shared {
 #[derive(Clone)]
 struct Link {
     ask: Ask,
+    choose: Choose,
     shared: Arc<Mutex<Shared>>,
     wake: Arc<Condvar>,
     ctx: egui::Context,
@@ -107,6 +125,13 @@ impl Link {
     fn toast(&self, said: impl Into<String>, good: bool) {
         self.get().toasts.push((said.into(), good, Instant::now()));
         self.ctx.request_repaint();
+    }
+    /// The questions that wait on this computer now, as the other half tells them whenever one comes or goes.
+    fn asked(&self, all: Value) {
+        if let Ok(all) = read(all) {
+            self.get().approvals = Some(all);
+            self.ctx.request_repaint();
+        }
     }
     fn look_again(&self) {
         self.get().look = true;
@@ -162,6 +187,12 @@ pub struct App {
     link: Link,
     at: View,
     dialog: Option<Dialog>,
+    /// A command's question, which comes before the dialog.
+    asking: Option<question::Asking>,
+    /// The system's own file dialog is open.
+    choosing: bool,
+    /// The system has no such dialog, so a path is typed.
+    no_chooser: bool,
     find: String,
     find_now: bool,
     only_running: bool,
@@ -172,14 +203,19 @@ pub struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, ask: Ask) -> App {
+    fn new(ctx: &egui::Context, ask: Ask, choose: Choose) -> App {
         let at = View { computer: None, page: Page::Projects, project: String::new(), tab: Tab::Overview, env: None, pick: None, part: None, errors: false };
-        let link = Link { ask, shared: Arc::default(), wake: Arc::default(), ctx: ctx.clone() };
+        let link = Link { ask, choose, shared: Arc::default(), wake: Arc::default(), ctx: ctx.clone() };
         link.get().view = Some(at.clone());
         let watch = link.clone();
         std::thread::spawn(move || keep_looking(&watch));
         let first = link.clone();
         std::thread::spawn(move || {
+            // They can wait already when the window opens. What is told in the meantime is newer.
+            let waiting = (first.ask)(None, "approvals", json!({})).and_then(read);
+            if let (Ok(waiting), mut s) = (waiting, first.get()) {
+                s.approvals.get_or_insert(waiting);
+            }
             reload_computers(&first);
             // A laptop that only controls the computer at home begins there.
             let only = Some(first.get().computers.computers.clone()).filter(|c| c.len() == 1).map(|c| c[0].key.clone());
@@ -193,7 +229,7 @@ impl App {
                 first.ctx.request_repaint();
             }
         });
-        App { link, at, dialog: None, find: String::new(), find_now: false, only_running: false, to_top: false, bar: None }
+        App { link, at, dialog: None, asking: None, choosing: false, no_chooser: false, find: String::new(), find_now: false, only_running: false, to_top: false, bar: None }
     }
 
     /// Does something slow away from the drawing. An error becomes a message.
@@ -233,8 +269,13 @@ impl App {
         if page == Page::Devices {
             self.load_devices();
         }
-        if page == Page::Settings && self.link.get().settings.is_none() {
-            self.load_settings();
+        if page == Page::Settings {
+            if self.link.get().settings.is_none() {
+                self.load_settings();
+            }
+            if self.at.computer.is_none() {
+                self.command(None);
+            }
         }
         self.to_top = true;
     }
@@ -256,6 +297,44 @@ impl App {
             link.get().settings = Some(found);
             link.ctx.request_repaint();
             Ok(())
+        });
+    }
+    /// Asks about the command `forge` in a terminal, or adds or removes it.
+    fn command(&self, on: Option<bool>) {
+        if on.is_some() {
+            self.link.get().command = None;
+        }
+        self.away(move |link, _| {
+            let done = on.map(|on| (link.ask)(None, "command", json!({"on": on})));
+            let now = (link.ask)(None, "command", json!({})).and_then(read);
+            link.get().command = now.ok();
+            link.ctx.request_repaint();
+            done.transpose()?;
+            if on == Some(true) {
+                link.toast("Added. Open a new terminal to use it.", true);
+            }
+            Ok(())
+        });
+    }
+    /// Asks for the path of a file in the system's own dialog, away from the drawing. The answer counts only while the
+    /// dialog of this window that asked is still open.
+    fn pick_file(&mut self, want: Want, then: impl FnOnce(&mut App, String) + Send + 'static) {
+        if self.choosing {
+            return self.link.toast("The file dialog is opening, or open behind this window", false);
+        }
+        self.choosing = true;
+        let instead = if matches!(want, Want::Save(_)) { "Type the whole path instead" } else { "Paste the text instead" };
+        let (link, asked) = (self.link.clone(), self.dialog.as_ref().map(Dialog::nr));
+        std::thread::spawn(move || {
+            let found = (link.choose)(want);
+            link.then(move |app| {
+                (app.choosing, app.no_chooser) = (false, found.is_err());
+                match found {
+                    Ok(Some(path)) if app.dialog.as_ref().map(Dialog::nr) == asked => then(app, path),
+                    Ok(_) => {}
+                    Err(e) => app.link.toast(format!("{e}. {instead}."), false),
+                }
+            });
         });
     }
     fn open_page(&self, url: &str) {
@@ -289,8 +368,27 @@ impl App {
     fn start(&mut self, project: &str, env: &str, protected: bool, restart: bool) {
         self.press(project, "start", json!({"env": env, "restart": restart}), protected);
     }
-    /// Does something in an environment with one press, after the typed name when it is protected.
-    fn press(&mut self, project: &str, op: &'static str, args: Value, protected: bool) {
+    /// Does something in an environment with one press, after the typed name when it is protected. What may push, undo,
+    /// delete or deploy is said first, and runs only after a yes.
+    fn press(&mut self, project: &str, op: &'static str, mut args: Value, protected: bool) {
+        let risky = self.risky(project, op, &args);
+        if !risky.is_empty() && args["confirm_risky"] != true {
+            let title = match &risky[..] {
+                [(name, _)] => format!("Run {name}?"),
+                _ => "Run these?".into(),
+            };
+            let what = risky.iter().map(|(name, does)| format!("{name}: {does}")).collect::<Vec<_>>().join("\n");
+            let p = project.to_string();
+            self.dialog = Some(
+                Dialog::new(title, "Run it", move |app, _| {
+                    args["confirm_risky"] = json!(true);
+                    app.press(&p, op, args, protected);
+                })
+                .text(format!("It may push, undo, delete or deploy, so Forge asks every time.\n{what}"))
+                .danger(),
+            );
+            return;
+        }
         let p = project.to_string();
         let env = args["env"].as_str().unwrap_or_default().to_string();
         let begin = move |app: &mut App, confirm: Option<String>| {
@@ -311,6 +409,34 @@ impl App {
             self.dialog = Some(Dialog::typed(&env, &format!("{env} is protected"), "It is connected to something that matters. Forge starts it only when a person says so.", "Start", move |app, name| begin(app, Some(name))));
         } else {
             begin(self, None);
+        }
+    }
+
+    /// What of a press is risky, by the project on screen: names and what they run.
+    fn risky(&self, project: &str, op: &str, args: &Value) -> Vec<(String, String)> {
+        let Some(detail) = self.link.get().detail.clone().filter(|d| d.0.project == project) else { return vec![] };
+        let (info, status) = &*detail;
+        // As the start itself does it: what runs in that environment already joins in, and a restart keeps to it.
+        let joined: Vec<&str> = status.apps.iter().filter(|_| args["env"] == status.environment.as_str()).map(|a| a.app.as_str()).collect();
+        let keeps = !joined.is_empty() && (op == "init" || args["restart"] == true);
+        let steps = |only: &[&str]| {
+            let starts = |app: &str| joined.contains(&app) || only.contains(&app) || (only.is_empty() && !keeps);
+            info.init.iter().flatten().filter(|s| s.risky && (op == "init" || s.due) && starts(&s.app)).map(|s| (s.name.clone(), format!("{} in {}", s.command, s.app))).collect::<Vec<_>>()
+        };
+        match (op, args["name"].as_str(), args["script"].as_str()) {
+            ("start" | "init", ..) => steps(&args["only"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>()),
+            ("press", Some(name), _) => {
+                let Some(b) = info.buttons.iter().flatten().find(|b| b.name == name) else { return vec![] };
+                let own = b.risky.then(|| (b.name.clone(), b.does()));
+                own.into_iter().chain(if b.command.is_none() { steps(&b.start.iter().map(String::as_str).collect::<Vec<_>>()) } else { vec![] }).collect()
+            }
+            ("press", None, Some(script)) => {
+                let app = args["app"].as_str().unwrap_or_default();
+                let Some(s) = info.apps.iter().find(|a| a.app == app).and_then(|a| a.scripts.iter().find(|s| s.name == script)) else { return vec![] };
+                let own = (s.risky || s.careful).then(|| (s.name.clone(), format!("{} in {app}", s.text)));
+                own.into_iter().chain(if s.serves { steps(&[app]) } else { vec![] }).collect()
+            }
+            _ => vec![],
         }
     }
 
@@ -341,7 +467,7 @@ impl App {
             self.link.look_again();
         }
         // Escape and the mouse's back button lead one step back.
-        if self.dialog.is_none() && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Extra1)) {
+        if self.free() && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Extra1)) {
             self.back();
         }
 
@@ -351,14 +477,19 @@ impl App {
             let room = ui.available_rect_before_wrap();
             set_scroll_edge(&ctx, room.right() + 22.0);
             let rect = egui::Rect::from_min_size(room.min, vec2(room.width().min(if self.at.tab == Tab::Logs { f32::INFINITY } else { 1100.0 }), room.height()));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| match self.at.page {
-                Page::Projects => pages::projects(self, ui),
-                Page::Project => project::page(self, ui),
-                Page::Devices => pages::devices(self, ui),
-                Page::Settings => pages::settings(self, ui),
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                pages::bypass_banner(self, ui);
+                match self.at.page {
+                    Page::Projects => pages::projects(self, ui),
+                    Page::Project => project::page(self, ui),
+                    Page::Devices => pages::devices(self, ui),
+                    Page::Settings => pages::settings(self, ui),
+                }
             });
         });
-        dialog::show(self, &ctx);
+        if !question::show(self, &ctx) {
+            dialog::show(self, &ctx);
+        }
         self.toasts(&ctx);
         {
             let mut shared = self.link.get();
@@ -370,7 +501,13 @@ impl App {
                     (shared.overview, shared.trouble) = (None, None);
                 }
                 if changed(|v| (v.computer.clone(), v.project.clone())) {
-                    shared.detail = None;
+                    (shared.detail, shared.usage) = (None, None);
+                }
+                if before.as_ref().map(|v| (&v.computer, &v.project, v.page)) != Some((&self.at.computer, &self.at.project, self.at.page)) {
+                    (shared.limits, shared.activity) = (None, None);
+                }
+                if changed(|v| (v.computer.clone(), String::new())) {
+                    shared.bypass = None;
                 }
                 shared.log = None;
                 shared.look = true;
@@ -380,6 +517,10 @@ impl App {
         motion::frame_end(&ctx);
     }
 
+    /// Nothing is over the page.
+    fn free(&self) -> bool {
+        self.dialog.is_none() && self.asking.is_none()
+    }
     fn back(&mut self) {
         if self.at.env.take().is_none() && self.at.page != Page::Projects {
             self.go(Page::Projects);
@@ -520,9 +661,9 @@ fn keep_looking(link: &Link) {
             // An answer about a page that is no longer open is dropped.
             if s.view.as_ref() == Some(&view) {
                 let changed = match found {
-                    Ok((overview, detail, log)) => {
-                        let changed = s.overview.as_ref() != Some(&overview) || s.detail != detail || s.log != log || s.trouble.is_some();
-                        (s.overview, s.detail, s.log, s.trouble) = (Some(overview), detail, log, None);
+                    Ok(Found { overview, detail, log, usage, limits, bypass, activity }) => {
+                        let changed = s.overview.as_ref() != Some(&overview) || s.detail != detail || s.log != log || s.usage != usage || s.limits != limits || s.bypass != bypass || s.activity != activity || s.trouble.is_some();
+                        (s.overview, s.detail, s.log, s.usage, s.limits, s.bypass, s.activity, s.trouble) = (Some(overview), detail, log, usage, limits, bypass, activity, None);
                         changed
                     }
                     Err(e) => {
@@ -543,20 +684,39 @@ fn keep_looking(link: &Link) {
     }
 }
 
-type Found = (Arc<Overview>, Option<Arc<(Info, Status)>>, Option<Arc<str>>);
+/// What one look found for the page on screen.
+struct Found {
+    overview: Arc<Overview>,
+    detail: Option<Arc<(Info, Status)>>,
+    log: Option<Arc<str>>,
+    usage: Option<Arc<Vec<Usage>>>,
+    limits: Option<Arc<Limits>>,
+    bypass: Option<Bypass>,
+    activity: Option<Arc<Vec<Activity>>>,
+}
 fn look(link: &Link, view: &View) -> Result<Found, String> {
     let ask = |op: &str, args: Value| (link.ask)(view.computer.as_deref(), op, args);
     let overview: Overview = ask("overview", json!({})).and_then(read)?;
+    // An older Forge knows no limits, bypass mode or activity, so nothing of them is shown.
+    let bypass = ask("bypass", json!({})).and_then(read).ok();
     if view.page != Page::Project || !overview.projects.iter().any(|p| p.project == view.project) {
-        return Ok((Arc::new(overview), None, None));
+        // The settings are about the computer on screen, like everything else.
+        let settings = view.page == Page::Settings;
+        let limits = settings.then(|| ask("limits", json!({})).and_then(read).ok().map(Arc::new)).flatten();
+        let activity = settings.then(|| ask("activity", json!({})).and_then(read).ok().map(Arc::new)).flatten();
+        return Ok(Found { overview: Arc::new(overview), detail: None, log: None, usage: None, limits, bypass, activity });
     }
     let project = json!({"project": view.project});
-    let (info, status) = std::thread::scope(|s| {
+    // Docker takes a moment for the numbers, so they are asked beside the rest, and only where they are shown.
+    let (info, status, usage, limits) = std::thread::scope(|s| {
         let info = s.spawn(|| ask("project", project.clone()).and_then(read::<Info>));
+        let usage = s.spawn(|| (view.tab == Tab::Overview).then(|| ask("usage", project.clone()).and_then(read::<Vec<Usage>>).ok()).flatten());
+        let limits = s.spawn(|| ask("limits", project.clone()).and_then(read::<Limits>).ok());
         let status = ask("status", project.clone()).and_then(read::<Status>);
-        (info.join().unwrap_or_else(|_| Err("the project couldn't be read".into())), status)
+        (info.join().unwrap_or_else(|_| Err("the project couldn't be read".into())), status, usage.join().ok().flatten(), limits.join().ok().flatten())
     });
     let (info, status) = (info?, status?);
+    let usage = usage.filter(|_| status.running().is_some()).map(Arc::new);
     let mut log = None;
     if view.tab == Tab::Logs && status.running().is_some() {
         let parts = status.parts();
@@ -565,7 +725,7 @@ fn look(link: &Link, view: &View) -> Result<Found, String> {
             log = Some(said.as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Nothing yet").into());
         }
     }
-    Ok((Arc::new(overview), Some(Arc::new((info, status))), log))
+    Ok(Found { overview: Arc::new(overview), detail: Some(Arc::new((info, status))), log, usage, limits: limits.map(Arc::new), bypass, activity: None })
 }
 
 // the process -------------------------------------------------------------------------------------------------------------
@@ -589,9 +749,12 @@ fn keep_look(theme: Choice, accent: Accent) {
     }
 }
 
+/// Who waits for which answer, by the number of its question.
+type Waiting = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>;
+
 /// The window's process: asks over its standard output, hears over its standard input.
 pub fn run() -> Result<(), Failure> {
-    let waiting: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>> = Arc::default();
+    let waiting: Waiting = Arc::default();
     let next = AtomicU64::new(1);
     let asked = waiting.clone();
     let ask: Ask = Arc::new(move |computer, op, args| {
@@ -620,6 +783,8 @@ pub fn run() -> Result<(), Failure> {
         probe_os_theme(Some(&cc.egui_ctx));
         apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
+        let app = App::new(&cc.egui_ctx, ask, crate::choose::system(cc));
+        let link = app.link.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
                 let Ok(mut said) = serde_json::from_str::<Value>(&line) else { continue };
@@ -627,6 +792,8 @@ pub fn run() -> Result<(), Failure> {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     ctx.request_repaint();
+                } else if said["approvals"].is_array() {
+                    link.asked(said["approvals"].take());
                 } else if let Some(tell) = said["id"].as_u64().and_then(|id| waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id)) {
                     tell.send(match said["error"].as_str() { Some(e) => Err(e.into()), None => Ok(said["ok"].take()) }).ok();
                 }
@@ -634,7 +801,7 @@ pub fn run() -> Result<(), Failure> {
             // The other half of Forge is gone, so nothing here could work any more.
             std::process::exit(0);
         });
-        Ok(Box::new(App::new(&cc.egui_ctx, ask)))
+        Ok(Box::new(app))
     }))?;
     // Requests still out hold threads; the work itself goes on in the other half.
     std::process::exit(0);

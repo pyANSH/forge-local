@@ -12,6 +12,7 @@ forge logs shop api --errors
 forge share shop web --public --with api     # a link and its passcode, for an hour
 forge stop shop
 forge clean shop                             # what can be made again: packages, builds, caches
+forge shell shop api                         # a terminal in the api's container, without secrets
 ```
 
 `forge --help` lists everything. `forge doctor` checks the computer. The Forge window does the same without a terminal.
@@ -23,8 +24,19 @@ forge clean shop                             # what can be made again: packages,
   drive can use either Docker. Settings, "Where projects run", fixes one for new projects. "Set up Ubuntu" there makes
   `forge` in a WSL terminal the same Forge. An older Forge inside WSL is found, and its projects can be moved over.
 - **Mac**: the `.dmg`. **Linux**: the `.deb` or the AppImage. Both need Docker.
+- **`forge` in a terminal**: Settings, "Terminal command", says whether it works and where it leads, and adds or removes it.
+  The Windows installer and the `.deb` bring it along; removed on Windows, it stays away after an update too. On a Mac it is
+  a link in `/usr/local/bin`, for which macOS itself may ask for an administrator's password. For an AppImage it is a copy in
+  Forge's own folder with a link in `~/.local/bin`, made new after an update when Forge starts. A `forge` of another program
+  is left alone.
 - **Android**: the `.apk`. **iPhone**: builds from source; putting it on a phone needs an Apple developer account.
-- **A server without a screen**: the `forge` command alone, with `forge serve --pair` for the devices.
+- **A server without a screen**: the `forge` command alone, with `forge serve --pair` for the devices. The first time, and
+  whenever a new device is let in, run it at a terminal; after that `forge serve` starts without one, as a service for
+  example. Leave the window out there: with it beside the command, Forge asks its questions in it (see "What waits for
+  you"). The `.deb` holds both, so take the command out of it:
+  `dpkg-deb -x Forge_*.deb forge && sudo install forge/usr/bin/forge /usr/local/bin/forge`, or, where the `.deb` is installed
+  already, `sudo install /usr/bin/forge /usr/local/bin/forge`. If the window was open on that computer before, Forge
+  remembers it: also end every `forge` there and take `app` out of `settings` in `~/.local/share/forge/state.json`.
 
 Closing the window leaves Forge beside the clock. "Quit" there leaves projects running too.
 
@@ -33,6 +45,20 @@ Closing the window leaves Forge beside the clock. "Quit" there leaves projects r
 - `forge import <folder>` finds one project or many, and `forge import <git address>` clones first. The variables of `.env`
   files become environments: `.env` is `dev`, `.env.staging` is `staging`. Names such as `production` are protected at once.
   There is always a `local` environment too. The window asks before it takes variables over.
+- `forge env import shop dev .env` takes a `.env` file into an environment, for every app or one (`--app`). A variable
+  that is saved already with another value is asked about first: replace or keep, one by one or all at once (`--replace`,
+  `--keep`). Equal values are left as they are. In a protected environment you are asked before a command replaces or
+  deletes a value that is saved, also by `forge env set` and `forge env unset`, and commands hear only which names are
+  saved there, not which values are the same. `forge env export shop dev .env.dev` writes the values out again, in
+  quotes where they need them. The file is readable by you only, inside WSL too; on a drive that can't do that, such as a
+  USB stick, Forge says so. Values come out only when you say yes to it in the window or on a paired device, and a protected environment needs its name typed. Agents never get them,
+  also not in bypass mode.
+- `forge env vault shop` moves the project's own `.env` files into the vault: their values go into the environments, each
+  file is kept as it was, sealed, and then it leaves the folder. Files that git tracks are refused: their values are in
+  its history anyway. So is a folder with a repository that git can't read. `forge env revert shop` puts them back byte for
+  byte, or with `--current` with the values Forge has now; the files as they were are then deleted for good. Both ask you
+  first, and for the values of a protected environment you type its name. In the window: an environment's "Files and the
+  vault". Forgetting the project deletes the files that are still in the vault, so put them back before that.
 - `forge clean` shows what can be made again and how much room it takes. It deletes only folders that git ignores and that
   hold nothing git knows, never while the project runs. Code, `.env` files and local databases stay. A folder with something
   like a key or a database in it isn't chosen by itself, and needs a typed word.
@@ -53,7 +79,7 @@ from = ["schema.json"]
 ## Phones and other computers
 
 On the computer: Devices, turn it on, "Pair a device". On the phone: "Scan the code". On another computer: "Add a
-computer" and paste the code. The other device then starts, stops, edits, shares and opens projects of that computer. An
+computer" and paste the code. The other device then starts, stops, edits, shares and opens projects of that computer, as you would there: protected environments with the typed name, risky presses with a yes, limits, clean-up, import and bypass mode. It also answers what a command on that computer waits for (see "What waits for you"). Pairing, removing a device, and who may connect, stay at the computer itself, and a shell opens only on its own screen. An
 app opens at its usual `localhost` address on the device itself, so pages and their API calls work unchanged.
 
 **Same ports.** What runs on a paired computer is open on a laptop by itself, at the same `localhost` ports, so cookies, CORS
@@ -69,7 +95,8 @@ Tailscale is off, Forge is closed or the project isn't running. If a program on 
   every device of your Tailscale network, paired or not.
 - Devices connect directly, over Tailscale or over a home network that you marked as such, port 41330. Any other address
   is turned away before a word is exchanged. Nothing goes through a server of ours.
-- Everything is encrypted (Noise). A code works once, for ten minutes. A device can be removed at any time.
+- Everything is encrypted (Noise). A code works once, for ten minutes. A device can be removed at any time. That, or
+  switching device access off, also ends what it has open, within seconds.
 - Android pauses apps in the background, so Forge shows a notification while the browser uses it. "Stop" there ends it.
 
 ## Ideas
@@ -91,15 +118,60 @@ Tailscale is off, Forge is closed or the project isn't running. If a program on 
 - Every project has its own network. Ports open on 127.0.0.1 only.
 - Migrations and seeds never run on a remote database when Forge can see them in the start scripts. It can't see
   migrations that an app runs from its own code.
-- Protected environments start only when a person types the name, in the window or at a terminal, and are never shared.
+- Protected environments start only when a person types the name, in the window or on a paired device, and are never shared.
 - A public link asks every visitor for a six-digit passcode before anything of the app is seen. It is new for each share,
   and after 100 wrong tries the link takes no more. A program sends it in the header `X-Forge-Passcode`. The app itself
   needs no change: pages, uploads, streams and WebSockets pass through as they are.
 - An app shared along with it (`--with api`) asks people who open it, but not programs: the page's own calls can't carry a
   passcode to another address. So whoever knows the address of that API can call it until the link ends.
 - Public links are refused for environments with remote data, and end on their own.
+- Risky buttons, scripts and set-up steps (those that push, undo, delete or deploy) ask a person every time. Agents can't
+  run them. A `forge.toml` can't call such a command safe: Forge reads its words itself.
+- `forge shell` gives a shell the app's plain values, not its secrets. Those come only with `--secrets` and the environment's
+  name typed by you, and so does a shell in a protected environment. One in a project that runs with real services asks too.
+- What runs counts, not only what is saved: an environment that was started with real services stays connected to them
+  until it is restarted, whatever its settings say since.
+- Bypass mode lifts the agent rules above for a time you choose, never the protected environments, remote databases,
+  public links or secret values. See Coding agents.
 - Known secrets are hidden in logs, and coding agents are given variable names only. That stops accidents, not intent: an
   agent that can change an app's code can make the app print its values.
+
+### What waits for you
+
+A coding agent with a shell can make a terminal and type into it, so Forge doesn't take a terminal for a person. When a
+command needs one, it says "Answer in the Forge window, or on a paired device" and waits there: the window comes to the
+front with the question, what it is about and which command asks. It waits five minutes, Ctrl+C takes it back, and anything but
+a yes is a no. If Forge isn't running, the command starts it. Where it can't, because there is no screen, as over SSH, only
+paired devices can answer, while `forge serve` runs. When nobody can answer, the command says so at once.
+
+- **What asks**: starting, pressing or seeding in a protected environment, risky work, a press or a seed in an environment
+  connected to real services, values that come out or go into a shell, `.env` files into the vault and back, replacing or
+  deleting a saved value of a protected environment, deleting an environment, going back to a restore point, forgetting a
+  project, deleting files that can't be made again, cleaning up all projects at once, bypass mode, and what decides who may
+  connect: letting a device in or removing one, which only the window of the computer itself answers. So does saving a button, a set-up step or a seed command as yours, because it then runs with your secrets.
+  `--agent` saves it as an agent's, without them and without a question.
+- **What doesn't**: anything an agent may do as well, such as saving and deleting values in environments that aren't
+  protected. Forge keeps no older value, so protect those whose values you have nowhere else. `--yes` skips only such questions, since an agent can write `--yes`
+  too.
+- `forge ask`, the window's requests for scripts, follows the same rules, also with `--computer`: a list of requests needs
+  nobody, everything else waits for you.
+- The answer comes back sealed with the vault key, for that one question, so a program that pretends to be the window
+  can't say yes. Bypass mode and the list of paired devices are sealed as well: written into Forge's files by hand they count for nothing.
+- **On a server that never had the window** the question stays at the terminal, and there an agent can answer it by
+  pretending to be one, or write a device into Forge's files. `forge doctor` says which of the two it is and why.
+  Without a terminal, as in a script, what asks is refused there.
+
+This stops an agent that goes through Forge. It doesn't stop a program that goes around it, and one that runs as you can:
+
+- read Forge's key and files, or the values of running apps through Docker,
+- change what Forge's files say about a button, an environment or whether the window was ever here, put back an older
+  copy of them (bypass mode that you ended early, until its own end), or bring its own copy of Forge along with that (where the
+  window was never open, such a copy alone is enough),
+- press Yes in the window by controlling the screen or its accessibility tree, or have started Forge itself on a screen of its own,
+- change a script on disk after you said yes to the command that runs it. The question shows the scripts of
+  `package.json` as they are at that moment.
+
+For agents you don't trust, use another user account or another computer.
 
 ## Coding agents
 
@@ -112,8 +184,37 @@ Tailscale is off, Forge is closed or the project isn't running. If a program on 
 - **When something doesn't work**, "Let an agent fix it" hands the error to Claude Code, in a terminal, or to a new thread in
   T3 Code, together with what is off limits. The text can also be copied for another agent.
 - A command that an agent or a `forge.toml` brought runs without your secrets, and away from anything real the environment is
-  connected to. Saving it yourself, in the window or at a terminal, makes it yours. Start commands do get the variables: they
-  are the app. Commands that migrate or seed only run on local databases, whoever wrote them.
+  connected to. Saving it yourself, in the window, makes it yours. Start commands do get the variables: they
+  are the app. `set_app` and `add_project` refuse agents a risky command as part of them, and a `migrate` command that it or a `forge.toml` brought
+  runs without your secrets. Commands that migrate or seed only run on local databases, whoever wrote them.
+- **One command.** The `run` tool runs a command in an app's container and answers with its output, under the same rules,
+  without a button. It refuses risky commands. `heavy: true` says it works the computer hard (a build, a test run).
+- Buttons and set-up steps can say `heavy` and `risky` too, in `set_button`, `set_init` and `forge.toml`.
+- **Bypass mode.** `forge bypass on --for 2h` (an hour when left out, a day at most), or the window, or a paired device,
+  lets agents do for that time what otherwise waits for you: risky commands, buttons and set-up steps, presses in
+  environments connected to real services, and their own commands with the environment's variables when they ask to run them (a person
+  pressing an agent's button still runs it without secrets). It ends by itself;
+  `forge bypass off` ends it sooner. Only a person turns it on: agents can ask whether it is on, and end it. Everything it
+  lets through is listed under activity, where it stays for two days or longer. It never lifts the rest: protected environments still need their name typed,
+  migrations and seeds stay off remote databases, public links stay closed to real data, and agents still get variable
+  names only. A command that has the variables can print them, so turn it on for agents you trust with them.
+
+## Limits
+
+Heavy work gets 2 CPUs and 2g of memory while the computer saves power, or while you are gaming. Everything else runs as it
+always does. Each run says when it is limited and why, and `forge status` shows what each part uses now.
+
+```sh
+forge limits                                 # the limits, and whether they count now
+forge limits --cpus 4 --memory 6g            # for all projects
+forge limits shop --memory 4g                # for one; --usual goes back
+forge limits --gaming off                    # or --power-saver off
+forge start shop local --limited             # limited whatever the power
+```
+
+Power saver is read from the system: power profiles on Linux, Low Power Mode on macOS, battery saver on Windows. Gaming comes
+from Orbit once you allow it with `forge orbit connect`. Without Orbit, gaming is not known and
+nothing is limited for it.
 
 ## Development
 
@@ -123,8 +224,9 @@ Tailscale is off, Forge is closed or the project isn't running. If a program on 
   only draws and asks, so a closed window takes no memory.
 - `cargo test -p forge-app` presses the window's buttons with a made-up engine. With `FORGE_SHOTS=<folder>` it also draws
   every page there.
-- `cargo test` and `node --test tests/gate.mjs`, then `tests/e2e.sh <part>` for switch, guards, agent, public, keeper, devices, hostile, links, buttons, helper, setup and away
-  against the real Docker. `FORGE_WINDOWS=1 FORGE_BIN=/mnt/c/.../forge.exe` runs them with a Windows build from WSL.
+- `cargo test` and `node --test tests/gate.mjs`, then `tests/e2e.sh <part>` for switch, guards, agent, public, keeper, devices, hostile, links, buttons, helper, setup, away and approve
+  against the real Docker. `FORGE_WINDOWS=1 FORGE_BIN=/mnt/c/.../forge.exe` runs them with a Windows build from WSL,
+  without what a person has to answer. They use a copy of the command without the window beside it, as on a server; `approve` is the one with it.
 - Installers: `node app/build.mjs --formats nsis`, or `dmg`, or `deb,appimage`, each on its own system.
   `.github/workflows/build.yml` makes all of them.
 - Android: `npx @tauri-apps/cli@2 android build --apk --target aarch64 --split-per-abi` in `app/`, with `FORGE_ANDROID_KEY`

@@ -12,13 +12,22 @@ fn on_tailscale(ip: Ipv4Addr) -> bool {
     a == 100 && (64..128).contains(&b)
 }
 
-/// `theirs` came in through `ours`.
-pub fn allowed(settings: &Settings, theirs: IpAddr, ours: IpAddr) -> bool {
-    let (IpAddr::V4(theirs), IpAddr::V4(ours)) = (theirs, ours) else { return false };
+/// `theirs` came in through `ours`. Gives the router of the home network that lets it in, empty for Tailscale and this
+/// computer itself, or None when nothing lets it in.
+pub fn way_in(settings: &Settings, theirs: IpAddr, ours: IpAddr) -> Option<String> {
+    let (IpAddr::V4(theirs), IpAddr::V4(ours)) = (theirs, ours) else { return None };
     if theirs.is_loopback() || (on_tailscale(theirs) && on_tailscale(ours)) {
-        return true;
+        return Some(String::new());
     }
-    theirs.is_private() && ours.is_private() && router().is_some_and(|r| settings.home.contains(&r.id))
+    if !theirs.is_private() || !ours.is_private() {
+        return None;
+    }
+    router().map(|r| r.id).filter(|id| settings.home.contains(id))
+}
+
+/// Whether a `way_in` from before still counts. The router isn't looked for again: a moment without it ends nothing.
+pub fn still_open(settings: &Settings, way: &str) -> bool {
+    way.is_empty() || settings.home.iter().any(|h| h == way)
 }
 
 #[derive(Clone)]
@@ -92,10 +101,11 @@ fn find_addresses() -> Vec<String> {
     // Nothing is sent: this only asks the system which of its addresses it would use.
     if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
         let to = router().map_or("192.0.2.1".to_string(), |r| r.address);
-        if let Some(IpAddr::V4(ip)) = socket.connect((to.as_str(), 9)).and_then(|()| socket.local_addr()).ok().map(|a| a.ip()) {
-            if ip.is_private() && !on_tailscale(ip) {
-                out.push(ip.to_string());
-            }
+        if let Some(IpAddr::V4(ip)) = socket.connect((to.as_str(), 9)).and_then(|()| socket.local_addr()).ok().map(|a| a.ip())
+            && ip.is_private()
+            && !on_tailscale(ip)
+        {
+            out.push(ip.to_string());
         }
     }
     if let Some(text) = tailscale().ok().and_then(|p| text_of(p, &["ip", "-4"])) {
@@ -181,12 +191,14 @@ mod tests {
     fn only_tailscale_and_home_networks_get_in() {
         let ip = |t: &str| t.parse::<IpAddr>().unwrap();
         let none = Settings::default();
+        let allowed = |s: &Settings, theirs, ours| way_in(s, theirs, ours).is_some_and(|way| still_open(s, &way));
         assert!(allowed(&none, ip("100.100.1.2"), ip("100.90.0.1")));
         assert!(!allowed(&none, ip("100.100.1.2"), ip("192.168.1.4")));
         assert!(!allowed(&none, ip("192.168.1.9"), ip("192.168.1.4")));
         assert!(!allowed(&none, ip("8.8.8.8"), ip("192.168.1.4")));
         if let Some(router) = router() {
-            let home = Settings { home: vec![router.id], ..Default::default() };
+            let home = Settings { home: vec![router.id.clone()], ..Default::default() };
+            assert!(!still_open(&none, &router.id));
             assert!(allowed(&home, ip("192.168.1.9"), ip("192.168.1.4")));
             assert!(!allowed(&home, ip("8.8.8.8"), ip("192.168.1.4")));
         }

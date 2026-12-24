@@ -2,7 +2,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use forge::model::{ALL_APPS, Button, Place, Step, Store, Tunnel, check_name, check_variable, list};
 use forge::run::{self, Options, Status};
-use forge::{api, aws, clean, detect, docker, import, keep, link, mcp, moving, services, share};
+use forge::ask::{self, Begin};
+use forge::{api, approve, aws, bypass, clean, detect, docker, dotenv, envfile, import, keep, link, mcp, moving, power, services, share};
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -26,24 +27,45 @@ enum Do {
         #[arg(long)] no_variables: bool, /// All projects found in the folder, not only one
         #[arg(long)] all: bool },
     /// Free disk space: packages, build output and caches that can be made again. Everything else stays
-    Clean { project: Option<String>, /// Don't ask
+    Clean { project: Option<String>, /// Don't ask. For all projects at once, only where the Forge app isn't installed
         #[arg(long)] yes: bool, /// Something more to delete, by its name in the list
         #[arg(long)] also: Vec<String> },
     /// Do all set-up steps of a project again and start it
-    Init { project: String, env: Option<String> },
+    Init { project: String, env: Option<String>, /// Say yes to risky set-up steps. Where the Forge app is installed, it asks all the same
+        #[arg(long)] yes: bool },
     /// Add or change a set-up step: what a fresh clone needs before its apps can start
     Step { project: String, name: String, #[arg(long, required_unless_present = "remove")] app: Option<String>, #[arg(long, required_unless_present = "remove")] command: Option<String>, /// Files and folders it makes, comma separated
         #[arg(long, value_delimiter = ',')] makes: Vec<String>, /// Files it reads: it runs again when they change
-        #[arg(long, value_delimiter = ',')] from: Vec<String>, #[arg(long)] remove: bool },
+        #[arg(long, value_delimiter = ',')] from: Vec<String>, /// It works the computer hard: limited on power saver or while gaming
+        #[arg(long)] heavy: bool, /// It may push, undo, delete or deploy: a person says yes every time
+        #[arg(long)] risky: bool, /// Save it as an agent's: it runs without your secrets, and nobody is asked
+        #[arg(long)] agent: bool, #[arg(long)] remove: bool },
     /// Projects and their environments
     List,
     /// Start a project, or switch it to another environment
-    Start { project: String, env: Option<String>, #[arg(long, value_delimiter = ',')] only: Vec<String> },
+    Start { project: String, env: Option<String>, #[arg(long, value_delimiter = ',')] only: Vec<String>, /// Say yes to risky set-up steps. Where the Forge app is installed, it asks all the same
+        #[arg(long)] yes: bool, /// With the CPU and memory limits, whatever the power
+        #[arg(long)] limited: bool },
     /// Start again with the newest settings
-    Restart { project: String },
+    Restart { project: String, /// Say yes to risky set-up steps. Where the Forge app is installed, it asks all the same
+        #[arg(long)] yes: bool },
     /// Stop a project; its local data stays
     Stop { project: String },
+    /// What runs, with each part's CPU and memory
     Status { project: Option<String> },
+    /// A terminal in an app's container, without secrets unless you ask for them
+    Shell { project: String, app: String, env: Option<String>, /// The real values too: you type the environment's name for them
+        #[arg(long)] secrets: bool, /// It works the computer hard: limited on power saver or while gaming
+        #[arg(long)] heavy: bool, /// With the CPU and memory limits, whatever the power
+        #[arg(long)] limited: bool },
+    /// The CPU and memory heavy work gets on power saver or while gaming, and whether that is now
+    Limits { project: Option<String>, #[arg(long)] cpus: Option<f64>, #[arg(long)] memory: Option<String>, /// Limit on power saver: on or off
+        #[arg(long)] power_saver: Option<Switch>, /// Limit while Orbit says you are gaming: on or off
+        #[arg(long)] gaming: Option<Switch>, /// With a project: back to the usual limits
+        #[arg(long)] usual: bool },
+    /// Orbit tells Forge when you are gaming
+    #[command(subcommand)]
+    Orbit(OrbitDo),
     /// Output of an app or service, with secrets hidden
     Logs { project: String, part: String, #[arg(short = 'n', long, default_value_t = 100)] lines: usize, #[arg(long)] errors: bool },
     /// Environments: create, fill, compare
@@ -55,11 +77,17 @@ enum Do {
     Button { project: String, name: String, /// Apps to start, comma separated
         #[arg(long, value_delimiter = ',')] start: Vec<String>, /// Another start command than usual: app=command
         #[arg(long = "with", requires = "start")] with: Vec<String>, /// App whose code the command uses
-        #[arg(long, requires = "command", conflicts_with = "start")] app: Option<String>, #[arg(long, requires = "app")] command: Option<String>, #[arg(long, default_value = "")] about: String, #[arg(long)] remove: bool },
+        #[arg(long, requires = "command", conflicts_with = "start")] app: Option<String>, #[arg(long, requires = "app")] command: Option<String>, #[arg(long, default_value = "")] about: String, /// It works the computer hard: limited on power saver or while gaming
+        #[arg(long)] heavy: bool, /// It may push, undo, delete or deploy: a person says yes every time
+        #[arg(long)] risky: bool, /// Save it as an agent's: its command runs without your secrets, and nobody is asked
+        #[arg(long)] agent: bool, #[arg(long)] remove: bool },
     /// Do what a button does
-    Press { project: String, button: String, env: Option<String> },
+    Press { project: String, button: String, env: Option<String>, /// Say yes when it is risky. Where the Forge app is installed, it asks all the same
+        #[arg(long)] yes: bool, /// With the CPU and memory limits, whatever the power
+        #[arg(long)] limited: bool },
     /// Fill the local database; the command is saved and replayed next time
-    Seed { project: String, env: String, #[arg(long, requires = "command")] app: Option<String>, #[arg(long, requires = "app")] command: Option<String> },
+    Seed { project: String, env: String, #[arg(long, requires = "command")] app: Option<String>, #[arg(long, requires = "app")] command: Option<String>, /// Save it as an agent's: it runs without your secrets
+        #[arg(long, requires = "command")] agent: bool },
     /// Save a restore point of an environment's local data
     Save { project: String, env: String, name: String },
     /// Go back to a restore point
@@ -77,6 +105,11 @@ enum Do {
     Remove { project: String },
     /// Check this computer
     Doctor,
+    /// Let coding agents do for a while what otherwise waits for you: risky work, and presses in environments connected
+    /// to real services. Protected environments, remote databases and secret values stay off limits
+    Bypass { /// on, off or status
+        what: BypassDo, /// How long, such as 30m or 2h: 1 hour when left out, 24 hours at most
+        #[arg(long = "for")] length: Option<String> },
     /// Answer a coding agent (MCP over standard input)
     Mcp,
     /// Let paired devices control this computer without the Forge window, on a server for example
@@ -96,6 +129,27 @@ enum Do {
 }
 
 #[derive(Subcommand)]
+enum OrbitDo {
+    /// Ask Orbit on this computer for a key; you allow it in Orbit
+    Connect,
+    /// Throw the key away
+    Forget,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum BypassDo {
+    On,
+    Off,
+    Status,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
+#[derive(Subcommand)]
 enum EnvDo {
     /// Create an environment with any name
     Add { project: String, env: String, /// Ask before starting it and never share it
@@ -106,8 +160,25 @@ enum EnvDo {
     Set { project: String, env: String, name: String, /// Only for this app
         #[arg(long)] app: Option<String> },
     Unset { project: String, env: String, name: String, #[arg(long)] app: Option<String> },
-    /// Read a .env file ("-" for standard input). The environment is created when it is new
-    Import { project: String, env: String, file: PathBuf, #[arg(long)] app: Option<String> },
+    /// Read a .env file ("-" for standard input). The environment is created when it is new. Values that differ from
+    /// the saved ones are asked about
+    Import { project: String, env: String, file: PathBuf, #[arg(long)] app: Option<String>, /// Replace every value that differs
+        #[arg(long, conflicts_with = "keep")] replace: bool, /// Keep every saved value that differs
+        #[arg(long)] keep: bool },
+    /// Write the values as a .env file ("-" or nothing for standard output). Only a person gets them
+    Export { project: String, env: String, file: Option<PathBuf>, /// What this app gets: the values for every app and its own
+        #[arg(long)] app: Option<String>, /// Replace the file without asking
+        #[arg(long)] force: bool },
+    /// Move the project's .env files into the vault: their values into the environments, the files themselves sealed,
+    /// so `forge env revert` puts them back as they were
+    Vault { project: String, /// Only the files of this environment
+        env: Option<String>, #[arg(long, conflicts_with = "keep")] replace: bool, #[arg(long)] keep: bool, /// Don't ask. Where the Forge app is installed, it asks all the same
+        #[arg(long)] yes: bool },
+    /// Put .env files that were moved into the vault back into the folder
+    Revert { project: String, /// One of them, such as .env; all when left out
+        file: Option<String>, /// Replace files that are there now
+        #[arg(long)] force: bool, /// With the values Forge has now instead of the file as it was
+        #[arg(long)] current: bool },
     /// Create environments from .env texts in AWS Secrets Manager, named <prefix>/<environment>/<app>
     ImportAws { project: String, #[arg(long)] prefix: String, #[arg(long)] profile: String, #[arg(long)] region: String },
     /// Names that one environment has and the other lacks
@@ -128,6 +199,16 @@ enum EnvDo {
 }
 
 fn main() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |why| {
+        // `forge logs shop api | head`: whoever read this has enough. That is no fault of Forge.
+        let left = if cfg!(windows) { "(os error 232)" } else { "(os error 32)" };
+        if why.payload().downcast_ref::<String>().is_some_and(|w| w.starts_with("failed printing to stdout") && w.ends_with(left)) {
+            // As other programs end then.
+            std::process::exit(141);
+        }
+        usual(why);
+    }));
     if let Err(error) = work(Cli::parse().command) {
         eprintln!("{error:#}");
         std::process::exit(1);
@@ -146,7 +227,7 @@ fn work(command: Do) -> Result<()> {
     let s = &mut store;
     match command {
         Do::Add { path, name, only } => {
-            let (name, apps) = mcp::add_project(s, &mcp::given_path(&path.to_string_lossy()), name.as_deref(), &only)?;
+            let (name, apps) = mcp::add_project(s, &mcp::given_path(&path.to_string_lossy()), name.as_deref(), &only, false)?;
             println!("{name}:");
             let p = s.project(&name)?;
             for app in &apps {
@@ -186,7 +267,7 @@ fn work(command: Do) -> Result<()> {
                 println!("Stays, unless you name it with --also:");
                 stay.iter().for_each(line);
             }
-            if yes && project.is_none() && !std::io::stdin().is_terminal() {
+            if yes && project.is_none() && !approve::can_ask(s) {
                 bail!("name the project: only a person cleans up all of them at once");
             }
             if go.is_empty() {
@@ -196,34 +277,34 @@ fn work(command: Do) -> Result<()> {
             println!("Can go, {} together:", clean::size(go.iter().map(|i| i.bytes).sum()));
             go.iter().for_each(line);
             let sure = go.iter().any(|i| !i.usual);
-            if sure {
-                confirm("Some of it can't be made again. Type delete to go on: ", "delete")?;
-            } else if !yes {
-                confirm("Packages and builds come back at the next start. Type yes to delete them: ", "yes")?;
+            // What comes back by itself, of one project: an agent may do that too.
+            if sure || !yes || project.is_none() {
+                approve::person(s, |_| Ok(Some(ask::clean_up(project.as_deref(), &go, yes))))?;
             }
             let ids: Vec<String> = go.into_iter().map(|i| i.id).collect();
             let (freed, kept) = clean::clean(s, project.as_deref(), &ids, sure, &say)?;
             kept.iter().for_each(|k| println!("not deleted: {k}"));
             println!("{} freed", clean::size(freed));
         }
-        Do::Init { project, env } => {
+        Do::Init { project, env, yes } => {
             let env = env.map_or_else(|| run::current(s, &project).or_else(|_| mcp::default_env(s, &project)), Ok)?;
-            let confirmed = confirm_protected(s, &project, &env, "do this there")?;
-            show(&mcp::run_init(s, &project, &env, confirmed, &say)?)?;
+            let (confirmed, sure) = agreed(s, &project, &env, Begin::Init, &[], yes)?;
+            show(&mcp::run_init(s, &project, &env, confirmed, sure, &say)?)?;
         }
-        Do::Step { project, name, app, command, makes, from, remove } => {
-            let agent = !std::io::stdin().is_terminal();
+        Do::Step { project, name, app, command, makes, from, heavy, risky, agent, remove } => {
             if remove {
-                mcp::remove_step(s, &project, &name, agent)?;
+                let yes = approve::person(s, |s| ask::remove_mine(s, &project, "set-up step", &name))?;
+                mcp::remove_step(s, &project, &name, yes.is_none())?;
                 println!("removed");
                 return Ok(());
             }
-            let old = s.project(&project)?.init.iter().find(|x| x.name == name).cloned();
-            if agent && old.as_ref().is_some_and(|x| !x.agent) {
-                bail!("the user made \"{name}\". Choose another name.");
+            let mut step = Step { name, app: app.unwrap_or_default(), command: command.unwrap_or_default(), makes, from, agent: agent || !at_terminal(), heavy, risky };
+            step.check(&s.project(&project)?.apps)?;
+            if !step.agent {
+                step.agent = approve::person(s, |s| ask::save_step(s, &project, &step)).map_err(ask::or_as_agent)?.is_none();
             }
-            let step = Step { name: name.clone(), app: app.unwrap_or_default(), command: command.unwrap_or_default(), makes, from, agent };
-            mcp::set_step(s, &project, step, old.map(|x| x.name).as_deref())?;
+            let old = s.project(&project)?.init.iter().find(|x| x.name == step.name).map(|x| x.name.clone());
+            mcp::set_step(s, &project, step, old.as_deref())?;
             println!("saved. It runs before the next start.");
         }
         Do::List => {
@@ -233,11 +314,11 @@ fn work(command: Do) -> Result<()> {
                 println!("  environments: {}", p.envs.iter().map(|(n, e)| if e.protected { format!("{n} (protected)") } else { n.clone() }).collect::<Vec<_>>().join(", "));
             }
         }
-        Do::Start { project, env, only } => {
+        Do::Start { project, env, only, yes, limited } => {
             share::close_expired(s)?;
             let env = env.map_or_else(|| mcp::default_env(s, &project), Ok)?;
-            let confirmed = confirm_protected(s, &project, &env, "start it")?;
-            show(&run::start(s, &project, &env, &Options { only, confirmed, ..Default::default() }, &say)?)?;
+            let (confirmed, sure) = agreed(s, &project, &env, Begin::Start, &only, yes)?;
+            show(&run::start(s, &project, &env, &Options { only, confirmed, sure, limited, ..Default::default() }, &say)?)?;
         }
         Do::Buttons { project } => {
             let p = s.project(&project)?;
@@ -246,37 +327,52 @@ fn work(command: Do) -> Result<()> {
                     (Some(app), Some(command)) => format!("runs \"{command}\" in {app}"),
                     _ => format!("starts {}{}", b.start.join(", "), b.commands.iter().map(|(a, c)| format!(", {a} with \"{c}\"")).collect::<String>()),
                 };
-                println!("{name}: {what}{}", if b.about.is_empty() { String::new() } else { format!(" ({})", b.about) });
+                let marks: String = [(b.heavy, ", heavy"), (run::risky_button(p, b), ", risky: asks every time")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
+                println!("{name}: {what}{marks}{}", if b.about.is_empty() { String::new() } else { format!(" ({})", b.about) });
             }
             for (name, app) in &p.apps {
                 println!("{name}: usually \"{}\", scripts: {}", app.run, list(detect::scripts(&p.root, app).iter().map(|s| &s.name)));
             }
         }
-        Do::Button { project, name, start, with, app, command, about, remove } => {
-            // Without a terminal it is a program that asks, most likely an agent.
-            let agent = !std::io::stdin().is_terminal();
+        Do::Button { project, name, start, with, app, command, about, heavy, risky, agent, remove } => {
             if remove {
-                mcp::remove_button(s, &project, &name, agent)?;
+                let yes = approve::person(s, |s| ask::remove_mine(s, &project, "button", &name))?;
+                mcp::remove_button(s, &project, &name, yes.is_none())?;
                 println!("removed");
                 return Ok(());
             }
             let commands = with.iter().map(|w| w.split_once('=').map(|(a, c)| (a.to_string(), c.to_string())).with_context(|| format!("--with {w}: write app=command"))).collect::<Result<_>>()?;
-            mcp::set_button(s, &project, &name, Button { about, start, commands, app, command, agent }, None)?;
+            let mut button = Button { about, start, commands, app, command, agent: agent || !at_terminal(), heavy, risky };
+            button.check(name.trim(), &s.project(&project)?.apps)?;
+            if !button.agent {
+                let yes = approve::person(s, |s| ask::save_button(s, &project, name.trim(), &button)).map_err(ask::or_as_agent)?;
+                // One that only starts apps is the same for everybody, so nobody was asked whether its words are true.
+                button.risky |= yes.is_none() && mcp::looks_risky(s.project(&project)?, &button);
+            }
+            mcp::set_button(s, &project, &name, button, None)?;
             println!("saved");
         }
-        Do::Press { project, button, env } => {
+        Do::Press { project, button, env, yes, limited } => {
             share::close_expired(s)?;
             let env = env.map_or_else(|| run::current(s, &project).or_else(|_| mcp::default_env(s, &project)), Ok)?;
-            let confirmed = confirm_protected(s, &project, &env, "do this there")?;
-            match mcp::press(s, &project, &env, &button, !std::io::stdin().is_terminal(), confirmed, &say)? {
+            let agreed = approve::person(s, |s| ask::press(s, &project, &env, &button, yes))?;
+            let yes = agreed.is_some();
+            // Bypass mode asks nobody. A terminal gives less there: an agent's button keeps running without the secrets.
+            let bypassed = !yes && at_terminal() && bypass::is_on(s);
+            if bypassed && ask::press_matters(s, &project, &env, &button, false)?.is_some() {
+                bypass::record(s, &project, format!("at a terminal, in bypass mode: pressed \"{button}\" in {env}"));
+            }
+            let (confirmed, sure) = agreed.map_or((false, bypassed), |q| (q.typed.is_some(), q.risky));
+            let asked = mcp::Asked { by_agent: !yes && !bypassed, confirmed, sure, limited };
+            match mcp::press(s, &project, &env, &button, asked, &say)? {
                 serde_json::Value::String(_) => println!("done"),
                 _ => show(&run::status(s, &project)?)?,
             }
         }
-        Do::Restart { project } => {
+        Do::Restart { project, yes } => {
             let env = run::current(s, &project).or_else(|_| mcp::default_env(s, &project))?;
-            let confirmed = confirm_protected(s, &project, &env, "start it")?;
-            show(&run::start(s, &project, &env, &Options { confirmed, restart: true, ..Default::default() }, &say)?)?;
+            let (confirmed, sure) = agreed(s, &project, &env, Begin::Restart, &[], yes)?;
+            show(&run::start(s, &project, &env, &Options { confirmed, restart: true, sure, ..Default::default() }, &say)?)?;
         }
         Do::Stop { project } => {
             run::stop(s, &project)?;
@@ -292,25 +388,90 @@ fn work(command: Do) -> Result<()> {
                 println!("nothing is running");
             }
             for name in names {
-                show(&run::status(s, &name)?)?;
+                let shown = show(&run::status(s, &name)?);
+                // docker stats takes a moment, so only what runs is asked.
+                for u in run::usage(s, &name).unwrap_or_default() {
+                    println!("  {} ({}): {:.0}% CPU, {}{}", u.part, u.role, u.cpu, u.memory, u.limited.map_or(String::new(), |l| format!(", limited: {l}")));
+                }
+                shown?;
             }
+        }
+        Do::Shell { project, app, env, secrets, heavy, limited } => {
+            // Docker needs one for this. Who sits there is asked below.
+            if !at_terminal() {
+                bail!("a shell needs a person at a terminal. Agents run one command with the run tool, or with a button");
+            }
+            let env = env.map_or_else(|| run::current(s, &project).or_else(|_| mcp::default_env(s, &project)), Ok)?;
+            let asked = approve::person(s, |s| ask::shell(s, &project, &app, &env, secrets))?;
+            if asked.is_none() && run::current(s, &project).is_ok_and(|c| c == env) {
+                ask::unasked(s, &project, &env, &format!("opened a shell in {app}"))?;
+            }
+            let confirmed = asked.is_some_and(|q| q.typed.is_some());
+            let code = run::shell(s, &project, &env, &run::Shell { app: &app, secrets, confirmed, heavy, limited }, &say)?;
+            std::process::exit(code);
+        }
+        Do::Limits { project, cpus, memory, power_saver, gaming, usual } => {
+            let on = |x: Switch| matches!(x, Switch::On);
+            if let Some(project) = project.as_deref().filter(|_| usual || cpus.is_some() || memory.is_some()) {
+                let usual_caps = power::caps(s, project);
+                let caps = (!usual).then(|| forge::model::Caps { cpus: cpus.unwrap_or(usual_caps.cpus), memory: memory.clone().unwrap_or(usual_caps.memory) });
+                if let Some(c) = &caps {
+                    c.check()?;
+                }
+                s.change(|st, _| { st.projects.get_mut(project).with_context(|| format!("no project \"{project}\""))?.limits = caps; Ok(()) })?;
+            } else if cpus.is_some() || memory.is_some() || power_saver.is_some() || gaming.is_some() {
+                let mut l = s.state.settings.limits.clone();
+                l.cpus = cpus.unwrap_or(l.cpus);
+                l.memory = memory.unwrap_or(l.memory);
+                l.power_saver = power_saver.map_or(l.power_saver, on);
+                l.gaming = gaming.map_or(l.gaming, on);
+                forge::model::Caps { cpus: l.cpus, memory: l.memory.clone() }.check()?;
+                s.change(|st, _| { st.settings.limits = l; Ok(()) })?;
+            }
+            let l = &s.state.settings.limits;
+            let caps = project.as_deref().map_or(forge::model::Caps { cpus: l.cpus, memory: l.memory.clone() }, |p| power::caps(s, p));
+            println!("Heavy work gets {} CPUs and {}{}", caps.cpus, caps.memory, project.as_deref().map_or(String::new(), |p| format!(" in {p}")));
+            println!("  on power saver: {}", if l.power_saver { "yes" } else { "no" });
+            println!("  while gaming: {}", if l.gaming { "yes" } else { "no" });
+            println!("Power saver is {}", if power::power_saver() { "on" } else { "off" });
+            println!("Gaming: {}", match (s.state.orbit.is_some(), power::orbit_gaming(s)) {
+                (false, _) => "not known. Let Orbit tell: forge orbit connect".to_string(),
+                (true, None) => "not known: Orbit is not running, or doesn't say".to_string(),
+                (true, Some(g)) => if g { "yes".into() } else { "no".into() },
+            });
+        }
+        Do::Orbit(OrbitDo::Connect) => {
+            power::orbit_connect(s, &say)?;
+            println!("connected to Orbit");
+        }
+        Do::Orbit(OrbitDo::Forget) => {
+            power::orbit_forget(s)?;
+            println!("forgotten");
         }
         Do::Logs { project, part, lines, errors } => println!("{}", run::logs(s, &project, &part, lines, errors)?.trim_end()),
         Do::Env(command) => env(s, command)?,
-        Do::Seed { project, env, app, command } => {
-            if let (Some(app), Some(command)) = (app, command) {
-                mcp::save_seed(s, &project, &env, &app, &command, false)?;
-            }
+        Do::Seed { project, env, app, command, agent } => {
             let running = run::current(s, &project)?;
             if running != env {
                 bail!("{project} is running {running}, not {env}. Start {env} first.");
             }
-            let confirmed = confirm_protected(s, &project, &env, "run its seed")?;
-            println!("{}", run::seed(s, &project, confirmed)?);
+            let mine = !agent && at_terminal();
+            let new = app.as_deref().zip(command.as_deref());
+            let asked = approve::person(s, |s| ask::seed(s, &project, &env, new.map(|(a, c)| (a, c, mine))));
+            let yes = if mine && new.is_some() { asked.map_err(ask::or_as_agent) } else { asked }?.is_some();
+            if let Some((app, command)) = new {
+                mcp::save_seed(s, &project, &env, app, command, !(mine && yes))?;
+            }
+            let confirmed = yes && s.env(&project, &env)?.protected;
+            let bypassed = !yes && at_terminal() && bypass::is_on(s);
+            if let Some(seed) = s.env(&project, &env)?.seed.clone().filter(|_| bypassed) {
+                ask::unasked(s, &project, &env, &format!("ran the seed \"{}\"", seed.command))?;
+            }
+            println!("{}", run::seed(s, &project, confirmed, !yes && !bypassed)?);
         }
         Do::Save { project, env, name } => println!("saved {} service(s). Start again when you like.", run::save(s, &project, &env, &name)?),
         Do::Restore { project, env, name } => {
-            confirm(&format!("The current local data of {env} will be replaced by \"{name}\". Type {env} to go on: "), &env)?;
+            approve::person(s, |s| ask::restore(s, &project, &env, &name).map(Some))?;
             println!("restored {} service(s). Start again when you like.", run::restore(s, &project, &env, &name)?);
         }
         Do::Share { project, app, public, with, minutes } => {
@@ -341,17 +502,43 @@ fn work(command: Do) -> Result<()> {
             println!("wrote {}", path.display());
         }
         Do::Remove { project } => {
-            confirm(&format!("Forge will forget {project} and delete the values saved for all of its environments. Type {project} to go on: "), &project)?;
+            approve::person(s, |s| ask::remove(s, &project).map(Some))?;
             run::stop(s, &project)?;
             s.change(|state, _| Ok(state.remove_project(&project)))?;
             println!("removed");
         }
+        Do::Bypass { what, length } => {
+            match what {
+                BypassDo::On => {
+                    let minutes = length.as_deref().map_or(Ok(bypass::USUAL_MINUTES), bypass::minutes)?;
+                    bypass::check(minutes)?;
+                    approve::person(s, |_| Ok(Some(ask::bypass_on(minutes))))?;
+                    bypass::set(s, Some(minutes), "the command line")?;
+                }
+                // It only takes rights away, so anybody may.
+                BypassDo::Off => {
+                    bypass::set(s, None, "the command line")?;
+                }
+                BypassDo::Status => {}
+            }
+            match bypass::until(s, bypass::now()) {
+                Some(until) => println!("bypass mode is on for {} more. What agents do is listed in the window's activity.", bypass::length(until.saturating_sub(bypass::now()).div_ceil(60))),
+                None => println!("bypass mode is off"),
+            }
+        }
         Do::Doctor => doctor(s),
         Do::Serve { pair, home } => {
+            approve::person(s, |s| Ok(ask::serve(s, pair, home)))?;
             if home {
                 api::from_window(None, "home", &serde_json::json!({"on": true}))?;
             }
             api::from_window(None, "device_access", &serde_json::json!({"on": true}))?;
+            *s = Store::open()?;
+            let unknown = s.state.devices.iter().filter(|(key, _)| !link::is_paired(s, key)).map(|(_, d)| approve::shown(&d.name)).collect::<Vec<_>>();
+            if !unknown.is_empty() {
+                eprintln!("not let in, because this Forge has no proof that it paired them: {}. Pair them again", unknown.join(", "));
+            }
+            approve::serve(s)?;
             if pair {
                 println!("{}", link::offer(&mut Store::open()?)?);
             }
@@ -363,20 +550,11 @@ fn work(command: Do) -> Result<()> {
             }
         }
         Do::Ask { op, args, computer, hold } => {
-            // Confirming is for people: an agent could otherwise do it here.
-            if args.contains("confirm") && !std::io::stdin().is_terminal() {
-                bail!("this needs a person to confirm it, at a terminal or in the Forge window");
-            }
-            let ask = |op: &str, args: &serde_json::Value| api::from_window(computer.as_deref(), op, args);
-            let mut args: serde_json::Value = serde_json::from_str(&args)?;
-            if ["press", "button_set", "button_remove", "step_set", "seed"].contains(&op.as_str()) && !std::io::stdin().is_terminal() {
-                args["agent"] = true.into();
-            }
-            let mut answer = ask(&op, &args)?;
+            let mut answer = ask::request(s, computer.as_deref(), &op, &args)?;
             // Follow a longer request to its end.
             while let Some(id) = answer["job"].as_u64() {
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                let now = ask("job", &serde_json::json!({"id": id}))?;
+                let now = api::from_window(computer.as_deref(), "job", &serde_json::json!({"id": id}))?;
                 if let Some(error) = now["error"].as_str() {
                     bail!("{error}");
                 }
@@ -385,11 +563,14 @@ fn work(command: Do) -> Result<()> {
                 }
             }
             println!("{answer}");
-            while hold {
-                std::thread::park();
+            if hold {
+                loop {
+                    std::thread::park();
+                }
             }
         }
         Do::MoveFromWsl { distribution } => {
+            approve::person(s, |_| Ok(Some(ask::move_from_wsl(&distribution))))?;
             println!("moved {}", list(moving::from_distribution(s, &distribution)?.iter()));
             moving::connect_terminal(&distribution)?;
             println!("\"forge\" in {distribution} is this Forge now");
@@ -432,40 +613,97 @@ fn env(s: &mut Store, command: EnvDo) -> Result<()> {
             check_variable(&name)?;
             check_app(s, &project, app.as_deref())?;
             s.env(&project, &env)?;
-            let value = if std::io::stdin().is_terminal() { rpassword::prompt_password(format!("{name}: "))? } else { read_stdin()?.trim_end_matches(['\r', '\n']).to_string() };
+            loses(s, &project, &env, app.as_deref(), vec![name.clone()], false)?;
+            let value = if at_terminal() { rpassword::prompt_password(format!("{name}: "))? } else { read_stdin()?.trim_end_matches(['\r', '\n']).to_string() };
             s.change(|state, vault| state.env_mut(&project, &env)?.set(vault, app.as_deref().unwrap_or(ALL_APPS), &name, &value))?;
             println!("saved {name}. Restart to use it.");
         }
         EnvDo::Unset { project, env, name, app } => {
+            loses(s, &project, &env, app.as_deref(), vec![name.clone()], true)?;
             let gone = s.change(|state, _| Ok(state.env_mut(&project, &env)?.vars.get_mut(app.as_deref().unwrap_or(ALL_APPS)).and_then(|v| v.remove(&name)).is_some()))?;
             if !gone {
                 bail!("{env} has no {name} there");
             }
             println!("removed {name}");
         }
-        EnvDo::Import { project, env, file, app } => {
+        EnvDo::Import { project, env, file, app, replace, keep } => {
             check_app(s, &project, app.as_deref())?;
+            let app = app.as_deref().unwrap_or(ALL_APPS);
             let text = if file.as_os_str() == "-" { read_stdin()? } else { std::fs::read_to_string(mcp::given_path(&file.to_string_lossy())).with_context(|| file.display().to_string())? };
+            let look = dotenv::import_look(s, &project, &env, app, &text, true)?;
+            let labels: Vec<(String, String)> = look.conflicts.iter().map(|n| (n.clone(), n.clone())).collect();
+            let replace = which(&labels, &dotenv::already(s, &project, &env, true), replace, keep, file.as_os_str() == "-")?;
+            loses(s, &project, &env, Some(app), look.conflicts.into_iter().filter(|n| replace.takes(n)).collect(), false)?;
             if !s.project(&project)?.envs.contains_key(&env) {
                 mcp::add_env(s, &project, &env)?;
             }
-            println!("{env}: {}", api::import(s, &project, &env, app.as_deref().unwrap_or(ALL_APPS), &text)?);
+            println!("{env}: {}", dotenv::import(s, &project, &env, app, &text, &replace, true)?);
+        }
+        EnvDo::Export { project, env, file, app, force } => {
+            check_app(s, &project, app.as_deref())?;
+            s.env(&project, &env)?;
+            let path = file.filter(|f| f.as_os_str() != "-").map(|f| std::path::absolute(mcp::given_path(&f.to_string_lossy()))).transpose()?;
+            if let Some(folder) = path.as_ref().filter(|p| p.is_dir()) {
+                bail!("{} is a folder", folder.display());
+            }
+            approve::person(s, |s| ask::export(s, &project, &env, app.as_deref(), path.as_deref(), force).map(Some)).map_err(|e| anyhow::anyhow!("{e:#}. Values go to a person only; agents get variable names, also in bypass mode"))?;
+            let (text, count) = dotenv::export(s, &project, &env, app.as_deref().unwrap_or(ALL_APPS))?;
+            match path {
+                None => print!("{text}"),
+                Some(path) => {
+                    let private = dotenv::write(&path, &text)?;
+                    eprintln!("wrote {count} values to {}{}", path.display(), if private { ", readable by you only" } else { dotenv::readable(private) });
+                }
+            }
+        }
+        EnvDo::Vault { project, env, replace, keep, yes } => {
+            let look = dotenv::vault_look(s, &project, env.as_deref(), true)?;
+            if look.files.is_empty() {
+                bail!("there is no .env file in {}", s.project(&project)?.root.display());
+            }
+            dotenv::tracked_refusal(&look.tracked)?;
+            for f in &look.files {
+                let apps = if f.apps == [ALL_APPS] { "every app".to_string() } else { f.apps.join(", ") };
+                println!("  {} goes to {}{}, {apps}{}", f.path, f.env, if f.new_env { " (new)" } else { "" }, if f.before { ", in place of the one moved before, which is then gone" } else { "" });
+            }
+            let labels: Vec<(String, String)> = look.conflicts.iter().map(|c| (c.id.clone(), c.words())).collect();
+            // Which of the values in a protected environment are the same isn't said here.
+            let guarded = look.conflicts.iter().any(|c| s.env(&project, &c.env).is_ok_and(|e| e.protected));
+            let replace = which(&labels, if guarded { "a value in Forge" } else { "another value in Forge" }, replace, keep, false)?;
+            // --yes can be an agent's, so it doesn't stand for the typed name of a protected environment.
+            let all = approve::asks_app(s) || !yes;
+            approve::person(s, |s| Ok(ask::vault(s, &project, env.as_deref(), &replace)?.filter(|q| all || q.typed.is_some())))?;
+            for line in dotenv::vault(s, &project, env.as_deref(), &replace, true)? {
+                println!("{line}");
+            }
+        }
+        EnvDo::Revert { project, file, force, current } => {
+            let files: Vec<String> = file.into_iter().collect();
+            approve::person(s, |s| ask::revert(s, &project, &files, current, force).map(Some))?;
+            for line in dotenv::revert(s, &project, &files, true, current)? {
+                println!("{line}");
+            }
         }
         EnvDo::ImportAws { project, prefix, profile, region } => {
             let apps: Vec<String> = s.project(&project)?.apps.keys().cloned().collect();
             let mut envs = BTreeSet::new();
+            let mut all = Vec::new();
             for saved in aws::saved_envs(&s.docker(&project)?, &prefix, &profile, &region)? {
-                let Some(app) = app_for(&apps, &saved.app) else {
-                    println!("{}: no app matches \"{}\", skipped", saved.env, saved.app);
-                    continue;
-                };
+                match app_for(&apps, &saved.app) {
+                    Some(app) => all.push((app, saved)),
+                    None => println!("{}: no app matches \"{}\", skipped", saved.env, saved.app),
+                }
+            }
+            let lost: Vec<ask::Lost> = all.iter().map(|(app, saved)| ask::Lost { env: saved.env.clone(), app: app.to_string(), names: envfile::parse(&saved.text).into_keys().collect() }).collect();
+            approve::person(s, |s| ask::lose_values(s, &project, &lost, false))?;
+            for (app, saved) in all {
                 if !s.project(&project)?.envs.contains_key(&saved.env) {
                     mcp::add_env(s, &project, &saved.env)?;
                     // Looks like production: safe until its owner says otherwise.
                     let protect = saved.env.split('-').any(|w| w == "prod" || w == "production");
                     s.change(|state, _| { let e = state.env_mut(&project, &saved.env)?; e.protected = protect; Ok(()) })?;
                 }
-                println!("{} / {app}: {}", saved.env, api::import(s, &project, &saved.env, app, &saved.text)?);
+                println!("{} / {app}: {}", saved.env, dotenv::import(s, &project, &saved.env, app, &saved.text, &dotenv::Replace::All, true)?);
                 envs.insert(saved.env);
             }
             println!("{} environment(s)", envs.len());
@@ -488,12 +726,13 @@ fn env(s: &mut Store, command: EnvDo) -> Result<()> {
             }
         }
         EnvDo::Rename { project, env, to } => {
+            approve::person(s, |s| ask::rename_env(s, &project, &env, &to))?;
             api::rename_env(s, &project, &env, &to)?;
             println!("{env} is now {to}");
         }
         EnvDo::Protect { project, env, off } => {
             if off {
-                confirm(&format!("{env} will start and share without asking. Type {env} to go on: "), &env)?;
+                approve::person(s, |s| ask::unprotect(s, &project, &env).map(Some))?;
             }
             api::protect(s, &project, &env, !off)?;
             println!("{env} is {}", if off { "no longer protected" } else { "protected" });
@@ -528,13 +767,18 @@ fn env(s: &mut Store, command: EnvDo) -> Result<()> {
             println!("copied");
         }
         EnvDo::Remove { project, env } => {
-            s.env(&project, &env)?;
-            confirm(&format!("The values, local data and restore points of {env} will be deleted for good. Type {env} to go on: "), &env)?;
+            approve::person(s, |s| ask::remove_env(s, &project, &env).map(Some))?;
             api::remove_env(s, &project, &env)?;
             println!("removed {env}");
         }
     }
     Ok(())
+}
+
+/// Asks before saved values of a protected environment are replaced or deleted.
+fn loses(s: &mut Store, project: &str, env: &str, app: Option<&str>, names: Vec<String>, deleted: bool) -> Result<()> {
+    let lost = [ask::Lost { env: env.into(), app: app.unwrap_or(ALL_APPS).into(), names }];
+    approve::person(s, |s| ask::lose_values(s, project, &lost, deleted)).map(drop)
 }
 
 /// The app a saved text belongs to: its exact name, or the only one that ends with it (`acme-api` for `api`).
@@ -557,27 +801,59 @@ fn read_stdin() -> Result<String> {
     Ok(text)
 }
 
-/// Needs a person at a terminal, on purpose: scripts and agents can't answer.
-fn confirm(question: &str, answer: &str) -> Result<()> {
-    if !std::io::stdin().is_terminal() {
-        bail!("this needs a person to confirm it, at a terminal or in the Forge window");
+/// Which values that differ from the saved ones to replace: as the flags say, or asked one by one. `labels`: the id of
+/// each and how it is shown. `what` they have: see `dotenv::already`.
+fn which(labels: &[(String, String)], what: &str, replace: bool, keep: bool, reading_stdin: bool) -> Result<dotenv::Replace> {
+    if labels.is_empty() || keep {
+        return Ok(dotenv::Replace::None);
     }
-    eprint!("{question}");
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    if line.trim() != answer {
-        bail!("nothing was changed");
+    if replace {
+        return Ok(dotenv::Replace::All);
     }
-    Ok(())
+    let names: Vec<String> = labels.iter().map(|(_, l)| l.clone()).collect();
+    if reading_stdin || !at_terminal() {
+        bail!("these have {what} already: {}. Say --replace or --keep", names.join(", "));
+    }
+    eprintln!("{} {} {what} already.", labels.len(), if labels.len() == 1 { "has" } else { "have" });
+    let mut chosen = BTreeSet::new();
+    let mut all: Option<bool> = None;
+    for (id, label) in labels {
+        let take = match all {
+            Some(all) => all,
+            None => loop {
+                eprint!("  {label}: r replace, k keep, R replace all, K keep all? ");
+                std::io::stderr().flush()?;
+                let mut line = String::new();
+                if std::io::stdin().read_line(&mut line)? == 0 {
+                    bail!("nothing was changed");
+                }
+                match line.trim() {
+                    "r" => break true,
+                    "k" => break false,
+                    "R" => { all = Some(true); break true }
+                    "K" => { all = Some(false); break false }
+                    _ => {}
+                }
+            },
+        };
+        if take {
+            chosen.insert(id.clone());
+        }
+    }
+    Ok(dotenv::Replace::Only(chosen))
 }
 
-fn confirm_protected(s: &Store, project: &str, env: &str, what: &str) -> Result<bool> {
-    if s.env(project, env)?.protected {
-        confirm(&format!("{env} is protected. Type {env} to {what}: "), env)?;
-        return Ok(true);
-    }
-    Ok(false)
+/// Somebody can type here. It says how to ask for a value or whose a new button is meant to be, and never who that is:
+/// an agent can make a terminal. A person is asked with `approve`.
+fn at_terminal() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+/// Asks what a start needs a person for. Answers whether they agreed to the protected environment, and to the risky
+/// set-up steps. In bypass mode those run without a question.
+fn agreed(s: &mut Store, project: &str, env: &str, how: Begin, only: &[String], yes: bool) -> Result<(bool, bool)> {
+    let asked = approve::person(s, |s| ask::begin(s, project, env, how, only, yes))?;
+    Ok(asked.map_or((false, false), |q| (q.typed.is_some(), q.risky)))
 }
 
 fn show(status: &Status) -> Result<()> {
@@ -618,6 +894,20 @@ fn doctor(s: &Store) {
         }
     }
     println!("Vault key: {}{}", s.vault.key_place, if s.vault.key_place.contains("file") { ". Anyone who can read your files can read it" } else { "" });
+    match approve::why_app(s) {
+        Some(why) => {
+            println!("Questions for a person: answered in the Forge window or on a paired device, never at a terminal. That is because {why}");
+            if !approve::has_screen() {
+                println!("  There is no screen here for that window. Devices that are paired already can answer while `forge serve` runs");
+                if s.state.settings.app.is_empty() {
+                    println!("  Is this a server? Then use the command alone, and the terminal asks: sudo install {} /usr/local/bin/forge", std::env::current_exe().map_or("forge".into(), |p| p.display().to_string()));
+                } else {
+                    println!("  Is this a server now? The README says what to do then, at \"A server without a screen\"");
+                }
+            }
+        }
+        None => println!("Questions for a person: asked at the terminal, because the Forge app was never here. A program can pretend to be a terminal, so don't let agents work on this computer unwatched"),
+    }
     println!("AWS (only for real AWS environments): {}", version("aws", &["--version"]).unwrap_or("not installed".into()));
     println!("Tailscale (only for sharing): {}", if share::tailscale().is_ok() { "running" } else { "not running here" });
 }

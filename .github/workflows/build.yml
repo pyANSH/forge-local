@@ -28,6 +28,18 @@ jobs:
           if-no-files-found: error
           path: target/${{ matrix.target }}/release/bundle/Forge_*
 
+  # Known holes in the crates Forge uses, and secrets anywhere in git.
+  safety:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - if: always()
+        run: cargo audit
+      - if: always()
+        run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.28.0 git /repo --redact --no-banner -v
+
   # Shows that the iPhone app builds. Installing it on a phone needs an Apple developer account for signing.
   iphone:
     runs-on: macos-latest

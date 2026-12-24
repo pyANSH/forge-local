@@ -1,19 +1,24 @@
 //! Projects, devices and settings.
 
-use super::data::{Project, Running, ago, short};
+use super::data::{Activity, Bypass, Project, Running, ago, clock, short};
 use super::dialog::{Extra, What, choose, pick, pre, row};
 use super::*;
+use crate::command::Can;
 
 /// The top of a page: what it is at the left, what can be done at the right.
-pub fn header(ui: &mut egui::Ui, title: &str, badge: Option<(&str, Tone)>, sub: &str, buttons: impl FnOnce(&mut egui::Ui)) {
+pub fn header(ui: &mut egui::Ui, title: &str, badges: &[(&str, Tone)], sub: &str, buttons: impl FnOnce(&mut egui::Ui)) {
     let t = tok();
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if sub.is_empty() { 40.0 } else { 52.0 }), egui::Sense::hover());
     let right = at_right(ui, r, "header", buttons);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+    let said = std::iter::once(title).chain(badges.iter().map(|b| b.0)).collect::<Vec<_>>().join(", ");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said));
     let y = if sub.is_empty() { r.center().y } else { r.top() + 15.0 };
-    let end = text::put(ui.painter(), pos2(r.left(), y), egui::Align2::LEFT_CENTER, title, font(Type::Title), t.text1, right - r.left() - if badge.is_some() { 120.0 } else { 16.0 });
-    if let Some((words, tone)) = badge {
-        badge_at(ui.painter(), pos2(end.right() + 12.0, y - 10.0), words, tone);
+    let end = text::put(ui.painter(), pos2(r.left(), y), egui::Align2::LEFT_CENTER, title, font(Type::Title), t.text1, right - r.left() - 120.0 * badges.len() as f32 - 16.0);
+    let mut x = end.right() + 12.0;
+    for (words, tone) in badges {
+        if right - x > 40.0 {
+            x = badge_at_max(ui.painter(), pos2(x, y - 10.0), words, *tone, right - x - 24.0).right() + 6.0;
+        }
     }
     if !sub.is_empty() {
         text::put(ui.painter(), pos2(r.left(), r.top() + 42.0), egui::Align2::LEFT_CENTER, sub, regular(12.5), t.text2, right - r.left() - 16.0);
@@ -105,7 +110,7 @@ pub fn projects(app: &mut App, ui: &mut egui::Ui) {
         _ if all.is_empty() => String::new(),
         _ => format!("{} {} · {} running", all.len(), if all.len() == 1 { "project" } else { "projects" }, running.len()),
     };
-    header(ui, "Projects", None, &sub, |ui| {
+    header(ui, "Projects", &[], &sub, |ui| {
         if trouble.is_none() && !all.is_empty() {
             if btn(ui, Some(icon_plus), "Add project", Kind::Primary, Size::Md, adding.is_none(), false).clicked() {
                 folders(app, String::new());
@@ -133,7 +138,7 @@ pub fn projects(app: &mut App, ui: &mut egui::Ui) {
                 app.only_running = now == 1;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !ui.ctx().egui_wants_keyboard_input() && app.dialog.is_none() && ui.input(|i| i.key_pressed(egui::Key::Slash)) {
+                if !ui.ctx().egui_wants_keyboard_input() && app.free() && ui.input(|i| i.key_pressed(egui::Key::Slash)) {
                     app.find_now = true;
                 }
                 let r = search_input(ui, &mut app.find, "Search", 200.0, &mut app.find_now);
@@ -475,7 +480,7 @@ fn delete(app: &mut App, of: Option<String>, ids: Vec<String>, confirm: Option<S
 // devices: always about this computer itself ----------------------------------------------------------------------------------
 
 pub fn devices(app: &mut App, ui: &mut egui::Ui) {
-    header(ui, "Devices", None, "", |_| {});
+    header(ui, "Devices", &[], "", |_| {});
     let (devices, computers) = {
         let s = app.link.get();
         (s.devices.clone(), s.computers.clone())
@@ -605,10 +610,11 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, words: &str) -> bool {
 // settings ------------------------------------------------------------------------------------------------------------------
 
 pub fn settings(app: &mut App, ui: &mut egui::Ui) {
-    header(ui, "Settings", None, "", |_| {});
-    let (settings, version) = {
+    header(ui, "Settings", &[], "", |_| {});
+    let (settings, version, limits, asking, bypass, activity) = {
         let s = app.link.get();
-        (s.settings.clone(), s.overview.as_ref().map(|o| o.version.clone()).unwrap_or_default())
+        let asking = s.jobs.get(&(None, String::new())).is_some_and(|j| j.op == "orbit_connect" && j.error.is_none());
+        (s.settings.clone(), s.overview.as_ref().map(|o| o.version.clone()).unwrap_or_default(), s.limits.clone(), asking, s.bypass.clone(), s.activity.clone())
     };
     scroll(app, ui, "settings", |app, ui| {
         a_card(ui, "Look", "", |ui| {
@@ -674,14 +680,212 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                 });
             }
         }
-        a_card(ui, "Coding agents", "They can start projects and read logs, but see variable names only.", |ui| {
+        // What is on the PATH of a paired computer is changed there.
+        if app.at.computer.is_none() {
+            command_card(app, ui);
+        }
+        if let Some(l) = limits {
+            limits_card(app, ui, &l, asking);
+        }
+        a_card(ui, "Coding agents", "They can start projects and read logs, but see variable names only. When a command needs you, it asks here and on paired devices.", |ui| {
             const COMMAND: &str = "claude mcp add forge -- forge mcp";
             pre(app, ui, COMMAND);
             ui.add_space(8.0);
             if button(ui, "Copy", Kind::Secondary, Size::Sm).clicked() {
                 app.copy(COMMAND);
             }
+            if let Some(b) = &bypass {
+                ui.add_space(12.0);
+                bypass_row(app, ui, b);
+            }
         });
+        if let Some(all) = activity {
+            activity_card(ui, &all);
+        }
         ui.label(rt(format!("Forge {version}. Values are sealed with a key in the {}.", s.key_place), Type::Caption, tok().text2));
+    });
+}
+
+/// Whether `forge` works in a terminal of this computer, and a way to have it there or not.
+fn command_card(app: &mut App, ui: &mut egui::Ui) {
+    let said = app.link.get().command.clone();
+    a_card(ui, "Terminal command", "Everything the window does, as the command \"forge\", also for coding agents and scripts.", |ui| {
+        let Some(c) = said else { return row(ui, 0, Some("starting"), "Looking for \"forge\"", &[], "In the folders a new terminal looks in.", |_| {}) };
+        row(ui, 0, Some(if c.works { "running" } else { "stopped" }), &c.title, &[], &c.about, |ui| {
+            if c.can == Some(Can::Add) && button(ui, "Add to PATH", Kind::Secondary, Size::Sm).clicked() {
+                app.command(Some(true));
+            }
+            if c.can == Some(Can::Remove) && button(ui, "Remove", Kind::DangerSoft, Size::Sm).clicked() {
+                app.command(Some(false));
+            }
+        });
+    });
+}
+
+/// How much heavy work gets, and when it is held to that.
+fn limits_card(app: &mut App, ui: &mut egui::Ui, l: &data::Limits, asking: bool) {
+    a_card(ui, "Limits", "Heavy work, like builds and test runs, gets less while the computer saves power or you are gaming. Everything else runs as it always does.", |ui| {
+        let caps = data::Caps { cpus: l.limits.cpus, memory: l.limits.memory.clone() };
+        let now = match l.now() {
+            Some(why) => format!("Limited now: {why}."),
+            None => "Not limited now.".into(),
+        };
+        row(ui, 0, None, &caps.said(), &[], &now, |ui| {
+            if button(ui, "Change", Kind::Secondary, Size::Sm).clicked() {
+                let all = l.limits.clone();
+                app.dialog = Some(
+                    Dialog::new("Limits", "Save", move |app, a| {
+                        let cpus = a.get("cpus").replace(',', ".").parse::<f64>().unwrap_or(f64::NAN);
+                        set_limits(app, json!({"cpus": cpus, "memory": a.get("memory"), "power_saver": all.power_saver, "gaming": all.gaming}));
+                    })
+                    .text("For every project without limits of its own.")
+                    .field("cpus", "CPUs, for example 2 or 1.5", What::Text, &caps.cpus.to_string())
+                    .needed()
+                    .field("memory", "Memory, for example 2g or 512m", What::Text, &caps.memory)
+                    .needed(),
+                );
+            }
+        });
+        ui.add_space(8.0);
+        let mut saver = l.limits.power_saver;
+        let power = if l.power_saver { "When power saver is on (it is now)" } else { "When power saver is on" };
+        if switch(ui, &mut saver, power) {
+            set_limits(app, json!({"cpus": l.limits.cpus, "memory": l.limits.memory, "power_saver": saver, "gaming": l.limits.gaming}));
+        }
+        ui.add_space(4.0);
+        let mut gaming = l.limits.gaming;
+        let game = match l.gaming {
+            Some(true) => "When Orbit gaming mode is on (it is now)",
+            _ => "When Orbit gaming mode is on",
+        };
+        if switch(ui, &mut gaming, game) {
+            set_limits(app, json!({"cpus": l.limits.cpus, "memory": l.limits.memory, "power_saver": l.limits.power_saver, "gaming": gaming}));
+        }
+        ui.add_space(8.0);
+        let (orbit, sub) = match (l.orbit_connected, asking) {
+            (_, true) => ("Orbit: waiting for your yes", "Allow Forge in Orbit: on its island, or in Settings, Extensions."),
+            (true, _) => ("Orbit: connected", "Orbit tells Forge when you are gaming."),
+            (false, _) => ("Orbit: not connected", "Without it, gaming is not known, and nothing is limited for it."),
+        };
+        row(ui, 1, Some(if asking { "starting" } else if l.orbit_connected { "running" } else { "stopped" }), orbit, &[], sub, |ui| {
+            if asking {
+                return;
+            }
+            if l.orbit_connected {
+                if button(ui, "Forget", Kind::DangerSoft, Size::Sm).clicked() {
+                    app.change("orbit_forget", json!({}), "Orbit is forgotten");
+                }
+            } else if button(ui, "Connect", Kind::Secondary, Size::Sm).clicked() {
+                app.away(|link, _| {
+                    let end = link.work(None, "", "orbit_connect", json!({}));
+                    link.get().jobs.remove(&(None, String::new()));
+                    end?;
+                    link.toast("Orbit is connected", true);
+                    Ok(())
+                });
+            }
+        });
+    });
+}
+
+/// To the computer on screen, as the limits shown are.
+fn set_limits(app: &App, limits: Value) {
+    app.away(move |link, computer| {
+        (link.ask)(computer.as_deref(), "limits_set", json!({"limits": limits}))?;
+        link.toast("Saved", true);
+        link.look_again();
+        Ok(())
+    });
+}
+
+// bypass mode ---------------------------------------------------------------------------------------------------------------
+
+/// What bypass mode lets agents do, and what it never lets them.
+const LIFTS: &str = "For that time, agents may:\n\u{2022} run risky commands, buttons and set-up steps (push, undo, delete, deploy)\n\u{2022} press in environments connected to real services\n\u{2022} run commands they wrote with the environment's variables, when they ask to run them";
+const NEVER: &str = "It never lifts:\n\u{2022} protected environments: their name is still typed by a person\n\u{2022} migrations and seeds: still only on local databases\n\u{2022} public links: still closed to real data\n\u{2022} secret values: agents still see variable names only";
+
+fn bypass_row(app: &mut App, ui: &mut egui::Ui, b: &Bypass) {
+    let (state, sub) = match b.until() {
+        Some(until) => ("starting", format!("On until {until}. Agents may do what otherwise waits for you; it ends by itself.")),
+        None => ("stopped", "For a while you choose, agents may do what otherwise waits for you to press it.".into()),
+    };
+    row(ui, 0, Some(state), "Agents: bypass mode", &[], &sub, |ui| {
+        if b.on {
+            if button(ui, "End now", Kind::DangerSoft, Size::Sm).clicked() {
+                set_bypass(app, None);
+            }
+        } else if button(ui, "Turn on", Kind::Secondary, Size::Sm).clicked() {
+            bypass_confirm(app);
+        }
+    });
+}
+
+/// For how long, after what it lifts and what it never lifts.
+pub fn bypass_confirm(app: &mut App) {
+    let lengths = [("60", "1 hour"), ("240", "4 hours"), ("1440", "24 hours")].map(|(m, w)| (m.to_string(), w.to_string())).to_vec();
+    app.dialog = Some(
+        Dialog::new("Turn on bypass mode?", "Turn on", |app, a| set_bypass(app, a.get("minutes").parse().ok()))
+            .text(format!("{LIFTS}\n\n{NEVER}\n\nA command that has the variables can print them, so turn it on for agents you trust with them. Everything it lets through is listed under Activity."))
+            .field("minutes", "For how long", What::Pick(lengths), "60")
+            .danger()
+            .wide(),
+    );
+}
+
+/// Across every page while bypass mode is on.
+pub fn bypass_banner(app: &mut App, ui: &mut egui::Ui) {
+    let Some(until) = app.link.get().bypass.as_ref().and_then(Bypass::until) else { return };
+    callout(Tone::Warn).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(rt(format!("Bypass mode for agents, until {until}"), Type::Name, tok().text1));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "End now", Kind::Secondary, Size::Sm).clicked() {
+                    set_bypass(app, None);
+                }
+            });
+        });
+    });
+    ui.add_space(12.0);
+}
+
+/// On for `minutes`, or off, on the computer on screen.
+fn set_bypass(app: &App, minutes: Option<u64>) {
+    app.away(move |link, computer| {
+        let now: Bypass = (link.ask)(computer.as_deref(), "bypass_set", json!({"minutes": minutes})).and_then(data::read)?;
+        let said = match now.until() {
+            Some(until) => format!("Bypass mode is on until {until}"),
+            None => "Bypass mode is off".into(),
+        };
+        link.get().bypass = Some(now);
+        link.toast(said, true);
+        link.look_again();
+        Ok(())
+    });
+}
+
+/// What bypass mode let through, the newest first.
+fn activity_card(ui: &mut egui::Ui, all: &[Activity]) {
+    a_card(ui, "Activity", "What agents did in bypass mode, and when it was turned on or off.", |ui| {
+        if all.is_empty() {
+            ui.label(rt("Nothing yet.", Type::Body, tok().text2));
+            return;
+        }
+        let id = egui::Id::unique("all-activity");
+        let every = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+        for (i, a) in all.iter().take(if every { all.len() } else { 8 }).enumerate() {
+            if i > 0 {
+                ui.add_space(6.0);
+            }
+            let place = if a.project.is_empty() { String::new() } else { format!(" · {}", a.project) };
+            ui.label(rt(format!("{}{place}", clock(a.at)), Type::Caption, tok().text2));
+            ui.add(egui::Label::new(rt(&a.what, Type::Body, tok().text1)).wrap());
+        }
+        if all.len() > 8 && !every {
+            ui.add_space(8.0);
+            if button(ui, &format!("Show all {}", all.len()), Kind::Ghost, Size::Sm).clicked() {
+                ui.data_mut(|d| d.insert_temp(id, true));
+            }
+        }
     });
 }

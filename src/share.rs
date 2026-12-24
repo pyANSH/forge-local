@@ -39,11 +39,9 @@ fn check_public(store: &mut Store, project: &str) -> Result<String> {
     if env.protected {
         bail!("{name} is protected, so it can't be shared publicly");
     }
-    let mut real = run::real_systems(store, project, &name)?;
     // The settings may have changed since the start; what runs now counts as well.
-    if real.is_empty() && store.docker(project)?.containers(Some(project))?.iter().any(|c| c.role == "pod" && c.real) {
-        real.push("since its last start".into());
-    }
+    let running = store.docker(project)?.containers(Some(project))?;
+    let real = run::real_with(store, project, &name, &running)?;
     if !real.is_empty() {
         bail!("{name} is connected to real systems ({}), and a public link would open them to anyone who has it and the passcode. Share an environment with local data, or share on Tailscale.", real.join(", "));
     }
@@ -192,6 +190,17 @@ pub fn tailnet(store: &mut Store, project: &str, app: &str, with: &[String], say
     if store.env(project, &name)?.protected {
         bail!("{name} is protected, so it can't be shared");
     }
+    let before = store.project(project)?.tailnet.clone();
+    let result = open_tailnet(store, project, app, with, say);
+    if result.is_err() {
+        // What this opened before it failed doesn't stay open.
+        let opened = store.project(project)?.tailnet.iter().filter(|p| !before.contains(p)).copied().collect();
+        close_ports(store, project, opened)?;
+    }
+    result
+}
+
+fn open_tailnet(store: &mut Store, project: &str, app: &str, with: &[String], say: Say) -> Result<Vec<(String, String)>> {
     let program = tailscale()?;
     let status: serde_json::Value = serde_json::from_slice(&command(program).args(["status", "--json"]).output()?.stdout)?;
     let host = status["Self"]["DNSName"].as_str().unwrap_or_default().trim_end_matches('.').to_string();
@@ -230,11 +239,15 @@ fn serve(store: &mut Store, project: &str, app: &str, program: &str, host: &str)
 
 pub fn close_tailnet(store: &mut Store, project: &str) -> Result<()> {
     let ports = store.project(project)?.tailnet.clone();
+    close_ports(store, project, ports)
+}
+
+fn close_ports(store: &mut Store, project: &str, ports: Vec<u16>) -> Result<()> {
     if ports.is_empty() {
         return Ok(());
     }
     let program = tailscale().context("this project is still shared on Tailscale, and sharing can't be switched off")?;
-    for port in ports {
+    for port in &ports {
         let out = command(program).args(["serve", &format!("--https={port}"), "off"]).output()?;
         let error = String::from_utf8_lossy(&out.stderr).to_string();
         if !out.status.success() && !error.contains("does not exist") {
@@ -242,7 +255,7 @@ pub fn close_tailnet(store: &mut Store, project: &str) -> Result<()> {
         }
     }
     store.change(|s, _| {
-        s.projects.get_mut(project).context("project")?.tailnet.clear();
+        s.projects.get_mut(project).context("project")?.tailnet.retain(|p| !ports.contains(p));
         Ok(())
     })
 }

@@ -14,6 +14,10 @@ impl Answers {
     pub fn raw(&self, name: &str) -> String {
         self.0.get(name).cloned().unwrap_or_default()
     }
+    /// Whether this path is still the one picked in the system's own dialog, which asked before a file is replaced.
+    pub fn picked(&self, name: &str) -> bool {
+        self.on(&format!("{name} picked"))
+    }
     pub fn on(&self, name: &str) -> bool {
         self.0.get(name).is_some_and(|v| v == "yes")
     }
@@ -33,6 +37,17 @@ struct Field {
     value: String,
     /// Only this answer, or any answer at all, lets the dialog go on.
     must: Option<String>,
+    /// A button that asks the system for a file.
+    file: Option<File>,
+    /// What came from there.
+    picked: Option<String>,
+}
+
+pub enum File {
+    /// The path to save at.
+    Place,
+    /// The text of a file, first looked for in this folder.
+    Text(String),
 }
 
 pub enum Extra {
@@ -43,9 +58,13 @@ pub enum Extra {
     Folders { parent: Option<String>, folders: Vec<String>, top: bool },
     /// A second thing to do instead.
     Instead(&'static str, Act),
+    /// "Replace all" and "Keep all", for the boxes below.
+    Every,
 }
 
 pub struct Dialog {
+    /// No other dialog has this number.
+    nr: u64,
     title: String,
     text: String,
     fields: Vec<Field>,
@@ -60,7 +79,8 @@ pub struct Dialog {
 
 impl Dialog {
     pub fn new(title: impl Into<String>, yes: &str, act: impl FnOnce(&mut App, Answers) + Send + 'static) -> Dialog {
-        Dialog { title: title.into(), text: String::new(), fields: vec![], extra: Extra::None, yes: yes.into(), danger: false, only: false, wide: false, act: Box::new(act), fresh: true }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Dialog { nr: NEXT.fetch_add(1, Ordering::Relaxed), title: title.into(), text: String::new(), fields: vec![], extra: Extra::None, yes: yes.into(), danger: false, only: false, wide: false, act: Box::new(act), fresh: true }
     }
     /// Says something and has one button.
     pub fn say(title: &str, yes: &str, extra: Extra) -> Dialog {
@@ -77,7 +97,21 @@ impl Dialog {
         self
     }
     pub fn field(mut self, name: &str, label: impl Into<String>, what: What, value: &str) -> Dialog {
-        self.fields.push(Field { name: name.into(), label: label.into(), what, value: value.into(), must: None });
+        self.fields.push(Field { name: name.into(), label: label.into(), what, value: value.into(), must: None, file: None, picked: None });
+        self
+    }
+    /// The last field takes only this answer.
+    pub fn must(mut self, answer: &str) -> Dialog {
+        if let Some(f) = self.fields.last_mut() {
+            f.must = Some(answer.into());
+        }
+        self
+    }
+    /// The last field gets a button that fills it in from the system's own file dialog.
+    pub fn file(mut self, file: File) -> Dialog {
+        if let Some(f) = self.fields.last_mut() {
+            f.file = Some(file);
+        }
         self
     }
     /// The last field can't stay empty.
@@ -99,6 +133,9 @@ impl Dialog {
         self.wide = true;
         self
     }
+    pub fn nr(&self) -> u64 {
+        self.nr
+    }
     pub fn is_folders(&self) -> bool {
         matches!(self.extra, Extra::Folders { .. })
     }
@@ -116,6 +153,10 @@ enum End {
     Yes,
     Instead,
     Folder(String),
+    /// Ticks every box, or none. The dialog stays.
+    Every(bool),
+    /// Asks the system for the file of this field. The dialog stays.
+    File(usize),
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -137,6 +178,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         ui.add_space(6.0);
         egui::ScrollArea::vertical().max_height((room.height() - 230.0).max(120.0)).show(ui, |ui| {
             extra(app, ui, &d.extra, &mut end);
+            if let Some(End::Every(on)) = end {
+                end = None;
+                for f in d.fields.iter_mut().filter(|f| matches!(f.what, What::Check)) {
+                    f.value = if on { "yes" } else { "" }.into();
+                }
+            }
             let ready = d.ready();
             for (i, f) in d.fields.iter_mut().enumerate() {
                 let salt = egui::Id::unique(("field", &d.title, &f.name));
@@ -144,13 +191,28 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let r = match &f.what {
                     What::Text | What::Secret => {
                         let secret = matches!(f.what, What::Secret);
-                        let r = ui.add(egui::TextEdit::singleline(&mut f.value).id(salt).password(secret).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0)).font(regular(13.5)));
+                        let edit = egui::TextEdit::singleline(&mut f.value).id(salt).password(secret).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0)).font(regular(13.5));
+                        let r = match f.file {
+                            Some(_) => ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if button(ui, "Choose...", Kind::Secondary, Size::Md).clicked() {
+                                    end = Some(End::File(i));
+                                }
+                                ui.add(edit)
+                            }).inner,
+                            None => ui.add(edit),
+                        };
                         if ready && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             end = Some(End::Yes);
                         }
                         Some(r)
                     }
-                    What::Long => Some(ui.add(egui::TextEdit::multiline(&mut f.value).id(salt).desired_width(f32::INFINITY).desired_rows(8).margin(vec2(10.0, 7.0)).font(egui::FontId::monospace(12.5)))),
+                    What::Long => {
+                        let r = ui.add(egui::TextEdit::multiline(&mut f.value).id(salt).desired_width(f32::INFINITY).desired_rows(8).margin(vec2(10.0, 7.0)).font(egui::FontId::monospace(12.5)));
+                        if f.file.is_some() && button(ui, "Choose a file...", Kind::Secondary, Size::Sm).clicked() {
+                            end = Some(End::File(i));
+                        }
+                        Some(r)
+                    }
                     What::Pick(choices) => {
                         pick(ui, salt, &f.label, choices, &mut f.value);
                         None
@@ -188,6 +250,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if end.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         end = Some(End::No);
     }
+    if let Some(End::File(i)) = end {
+        return ask_for_file(app, d, i);
+    }
     let Some(end) = end else {
         app.dialog = Some(d);
         return;
@@ -196,11 +261,44 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.load_devices();
     }
     match (end, d.extra) {
-        (End::No, _) => {}
+        (End::No | End::File(_), _) => {}
         (End::Instead, Extra::Instead(_, act)) => act(app, Answers(HashMap::new())),
         (End::Folder(path), _) => pages::folders(app, path),
-        _ => (d.act)(app, Answers(d.fields.into_iter().map(|f| (f.name, f.value)).collect())),
+        _ => {
+            let picked: Vec<String> = d.fields.iter().filter(|f| f.picked.as_ref() == Some(&f.value)).map(|f| format!("{} picked", f.name)).collect();
+            (d.act)(app, Answers(d.fields.into_iter().map(|f| (f.name, f.value)).chain(picked.into_iter().map(|p| (p, "yes".into()))).collect()))
+        }
     }
+}
+
+/// Fills in a field from the system's own file dialog. This one stays open meanwhile.
+fn ask_for_file(app: &mut App, d: Dialog, i: usize) {
+    let want = match &d.fields[i].file {
+        Some(File::Text(folder)) => Want::Open(folder.into()),
+        _ => Want::Save(d.fields[i].value.trim().into()),
+    };
+    let text = matches!(want, Want::Open(_));
+    app.dialog = Some(d);
+    app.pick_file(want, move |app, path| {
+        let found = if text { text_of(&path) } else { Ok(path) };
+        let Some(f) = app.dialog.as_mut().and_then(|d| d.fields.get_mut(i)) else { return };
+        match found {
+            Ok(found) => {
+                f.picked = (!text).then(|| found.clone());
+                f.value = found;
+            }
+            Err(e) => app.link.toast(e, false),
+        }
+    });
+}
+
+/// What is in a file that is as small as .env files are.
+fn text_of(path: &str) -> Result<String, String> {
+    let about = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if !about.is_file() || about.len() > 1_000_000 {
+        return Err(format!("{path} is too big for a .env file"));
+    }
+    std::fs::read_to_string(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { format!("{path} isn't a text file") } else { format!("{path}: {e}") })
 }
 
 fn extra(app: &App, ui: &mut egui::Ui, extra: &Extra, end: &mut Option<End>) {
@@ -257,6 +355,17 @@ fn extra(app: &App, ui: &mut egui::Ui, extra: &Extra, end: &mut Option<End>) {
                 });
             });
             ui.add_space(8.0);
+        }
+        Extra::Every => {
+            ui.horizontal(|ui| {
+                if button(ui, "Replace all", Kind::Secondary, Size::Sm).clicked() {
+                    *end = Some(End::Every(true));
+                }
+                if button(ui, "Keep all", Kind::Secondary, Size::Sm).clicked() {
+                    *end = Some(End::Every(false));
+                }
+            });
+            ui.add_space(6.0);
         }
         Extra::Instead(label, _) => {
             if button(ui, label, Kind::DangerSoft, Size::Sm).clicked() {

@@ -264,7 +264,9 @@ pub fn uses_port(key: &str, values: &BTreeMap<String, String>, needs: &[String],
 
 /// Points an app's variables at the services that run locally in this environment.
 pub fn use_local(app: &App, values: &mut BTreeMap<String, String>, local: &[String], password: &str) {
-    let names: Vec<(String, String)> = app.example.iter().filter(|(k, _)| !values.contains_key(*k)).chain(values.iter()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    // The examples come with the repository, so one of them could be called PATH and change Docker itself.
+    let examples = app.example.iter().filter(|(k, _)| !values.contains_key(*k) && crate::model::check_variable(k).is_ok());
+    let names: Vec<(String, String)> = examples.chain(values.iter()).map(|(k, v)| (k.clone(), v.clone())).collect();
     for (name, old) in names {
         if let Some(value) = local_value(&name, &old, local, &app.needs, password) {
             values.insert(name, value);
@@ -336,6 +338,15 @@ mod tests {
         assert_eq!(v["ELASTICSEARCH_DNS_NAME"], "http://localhost:9200");
         assert_eq!(v["ELASTICSEARCH_INDEX_NAME"], "sandbox");
         assert_eq!(v["API_KEY"], "keep");
+    }
+
+    #[test]
+    fn an_example_never_changes_docker_itself() {
+        let example = map(&[("PATH", "postgres://a"), ("LD_PRELOAD", "postgres+/evil.so://a"), ("DOCKER_HOST", "redis://a"), ("DIRECT_URL", "postgres://a")]);
+        let app = App { needs: vec!["postgres".into(), "redis".into()], example, ..Default::default() };
+        let mut v = BTreeMap::new();
+        use_local(&app, &mut v, &["postgres".into(), "redis".into()], "pw");
+        assert_eq!(v.into_keys().collect::<Vec<_>>(), ["DATABASE_URL", "DIRECT_URL", "REDIS_URL"]);
     }
 
     #[test]
