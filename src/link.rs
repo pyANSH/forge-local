@@ -191,11 +191,16 @@ impl Channel {
 
 // ---- the computer that is controlled ----
 
-struct Offer {
-    code: [u8; 32],
-    until: Instant,
+/// Ends in a colon, so nothing else that Forge seals has this place.
+const OFFER: &str = "pairing code:";
+
+/// The code that waits for a device. It is in Forge's file, sealed, because the program that makes it (a command) need
+/// not be the one that devices connect to (the app beside the clock).
+fn waiting_code(state: &State, vault: &Vault, now: u64) -> Option<[u8; 32]> {
+    let text = vault.unseal(state.offer.as_ref()?, OFFER).ok()?;
+    let (until, code) = text.split_once(' ')?;
+    (until.parse::<u64>().ok()? > now).then(|| unhex(code)?.try_into().ok()).flatten()
 }
-static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
 
 /// Ties a device's entry to its key. Ends in a colon, so nothing else that Forge seals has this place.
 fn paired_place(device: &str) -> String {
@@ -233,10 +238,15 @@ pub fn offer(store: &mut Store) -> Result<String> {
     if addresses.is_empty() {
         bail!("this computer is neither on Tailscale nor on a home network");
     }
-    listen()?;
+    if let Err(error) = listen() {
+        // The app beside the clock has the port, and lets the device in.
+        if crate::model::lock_named(&crate::model::data_dir()?, " app").is_ok() {
+            return Err(error);
+        }
+    }
     let code = random::<32>()?;
     let text = format!("forge:{}/{}/{}/{}/{}", identity(store)?.public, hex(&code), port(), addresses.join(","), hex(net::own_name().as_bytes()));
-    *OFFER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Offer { code, until: Instant::now() + Duration::from_secs(600) });
+    store.change(|s, vault| { s.offer = Some(vault.seal(&format!("{} {}", now() + 600, hex(&code)), OFFER)?); Ok(()) })?;
     Ok(text)
 }
 
@@ -367,7 +377,7 @@ fn welcome(mut stream: TcpStream) -> Result<()> {
     let keys = identity(&mut store)?;
     let code = match kind[0] {
         TALK => None,
-        PAIR => Some(OFFER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|o| o.until > Instant::now()).context("no code is waiting")?.code),
+        PAIR => Some(waiting_code(&store.state, &store.vault, now()).context("no code is waiting")?),
         _ => bail!("unknown greeting"),
     };
     let mut builder = Builder::new(pattern(kind[0]).parse()?).prologue(&kind)?.local_private_key(&keys.private)?;
@@ -387,13 +397,13 @@ fn welcome(mut stream: TcpStream) -> Result<()> {
     if let Some(code) = code {
         // Only now is it certain that the other side knows the code: this message opens only with it.
         let hello = channel.hear(LONGEST_REQUEST)?.context("nothing was said")?;
-        let mut offer = OFFER.lock().unwrap_or_else(|e| e.into_inner());
-        if offer.as_ref().is_none_or(|o| o.code != code) {
-            bail!("the code was used already");
-        }
-        *offer = None;
         let name: String = hello["name"].as_str().unwrap_or("device").chars().filter(|c| !c.is_control()).take(40).collect();
         store.change(|s, vault| {
+            // Looked at again under the lock, so of two devices with the same code only one gets in.
+            if waiting_code(s, vault, now()) != Some(code) {
+                bail!("the code was used already");
+            }
+            s.offer = None;
             let sealed = vault.seal("yes", &paired_place(&device))?;
             Ok(s.devices.insert(device.clone(), Device { name, added: now(), seen: now(), sealed }))
         })?;
@@ -1040,6 +1050,22 @@ mod tests {
         store.state.devices.get_mut("bb").unwrap().sealed.clear();
         seal_devices(&mut store.state, &vault()).unwrap();
         assert!(!is_paired(&store, "bb") && is_paired(&store, "aa"));
+    }
+
+    #[test]
+    fn a_waiting_code_is_sealed_and_ends_by_itself() {
+        let vault = Vault::with_key(&"07".repeat(32)).unwrap();
+        let (code, mut state) = ([5; 32], State::default());
+        assert_eq!(waiting_code(&state, &vault, 0), None);
+        let text = format!("1000 {}", hex(&code));
+        state.offer = Some(vault.seal(&text, OFFER).unwrap());
+        assert_eq!(waiting_code(&state, &vault, 999), Some(code));
+        assert_eq!(waiting_code(&state, &vault, 1000), None);
+        // Written by hand, or sealed for something else: worth nothing.
+        for made_up in [text.clone(), vault.seal(&text, "paired device aa:").unwrap()] {
+            state.offer = Some(made_up);
+            assert_eq!(waiting_code(&state, &vault, 999), None);
+        }
     }
 
     #[test]

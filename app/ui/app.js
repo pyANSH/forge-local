@@ -1,4 +1,6 @@
 // The whole interface. It holds no rules of its own: what is allowed is decided by the engine it asks.
+import { codePages } from "./code.js";
+
 const tauri = window.__TAURI__;
 const side = document.querySelector("#side");
 const main = document.querySelector("#main");
@@ -197,17 +199,22 @@ async function lookForQuestions() {
 
 // ---- moving around ----
 
+// Reading code has pages of its own, above these.
+const code = codePages({ h, drawing, toast, copy, ask, computer: (key) => computers.computers.find((c) => c.key === key)?.name ?? "this computer", redraw: () => { draw(); refresh(); } });
+
 let depth = 0; // pages opened since the first one, so "back" leads there
 function go(page, more = {}) {
   Object.assign(at, { page, env: null, tab: "overview", pick: null, part: null, errors: false }, more);
   detail = null;
   logText = null;
   draw();
+  if (page === "project") code.look([at.project], at.computer);
   refresh();
   main.scrollTop = 0;
 }
 // The phone's back button closes a page before it closes Forge.
 addEventListener("popstate", (e) => {
+  if (code.came(e.state)) return;
   depth = e.state?.depth ?? 0;
   if (depth && at.page === "project") { at.env = null; draw(); } else go("home", { project: null });
 });
@@ -248,6 +255,7 @@ async function refresh() {
     bypass = by;
     activity = act;
     if (!same) draw();
+    code.look(page === "project" ? [project] : page === "home" ? all.projects.map((p) => p.project) : [], computer);
   } catch (e) {
     if (computer !== at.computer) return;
     if (trouble !== String(e)) { trouble = String(e); draw(); }
@@ -258,8 +266,8 @@ let refreshing = false;
 setInterval(async () => {
   if (document.hidden || refreshing) return;
   refreshing = true;
-  // The page behind a dialog stays as it is, but a question still comes up.
-  await (document.querySelector("dialog:not(.ask)") ? lookForQuestions() : refresh());
+  // The page behind a dialog or behind code stays as it is, but a question still comes up.
+  await (document.querySelector("dialog:not(.ask)") || code.isOpen ? lookForQuestions() : refresh());
   refreshing = false;
 }, 3000);
 document.addEventListener("visibilitychange", () => document.hidden || refresh());
@@ -340,7 +348,7 @@ function homePage() {
       return h("div", { class: `row ${state}` },
         h("button", { class: "open", type: "button", "data-focus": `project ${p.project}`, onclick: () => visit("project", { project: p.project }) }, icon(doing && !doing.error ? "wait" : state), h("span", { class: "name" }, p.project), p.running && badge(p.running.env, safe ? "on" : "wrong"), h("span", { class: "state" }, short(p.folder))),
         h("div", { class: "apps" }, p.apps.map((a) => h("span", {}, icon(p.running ? (a.up ? "on" : "wrong") : ""), a.app))),
-        h("div", { class: "buttons" }, doing && !doing.error ? button("Working…", () => visit("project", { project: p.project }))
+        h("div", { class: "buttons" }, code.sign(p.project, at.computer), doing && !doing.error ? button("Working…", () => visit("project", { project: p.project }))
           : state === "wrong" ? [button("See why", () => visit("project", { project: p.project }), "bad"), button("Stop", quietly(() => work(p.project, "stop")))]
           : p.running ? [button("Open", quietly(async () => { const a = frontOf((await ask("status", { project: p.project })).apps); if (a) await openApp(p.project, a); else visit("project", { project: p.project }); }), "", "open"), button("Stop", quietly(() => work(p.project, "stop")))]
           : next ? button(`Start ${next}`, () => start(p.project, next, p.envs.find((e) => e.env === next)?.protected), "", "play") : button("Choose environment", () => visit("project", { project: p.project }))));
@@ -453,7 +461,15 @@ function projectPage() {
   const name = at.project;
   if (trouble) return homePage();
   const crumb = h("button", { class: "crumb", type: "button", onclick: () => visit("home") }, "‹ Projects");
-  if (!detail) return [crumb, h("div", { class: "top" }, h("h1", {}, name)), h("p", { class: "soft" }, "Looking…")];
+  const tabs = h("div", { class: "tabs" }, TABS.map(([tab, text]) => h("button", { type: "button", "aria-current": at.tab === tab ? "page" : null, "data-focus": `tab ${tab}`, onclick: () => { at.env = null; at.tab = tab; draw(); if (tab === "logs") refresh(); } }, text)));
+  if (!detail) {
+    // The code can be read before the rest is known. It stands where it will stand then, so nothing jumps under a thumb.
+    const p = overview?.projects.find((x) => x.project === name);
+    const env = p?.last_env ?? p?.envs[0]?.env;
+    const wait = (p?.running || env) && button(p.running ? "Open" : `Start ${env}`, () => {});
+    if (wait) wait.disabled = true;
+    return [crumb, h("div", { class: "top" }, h("div", {}, h("h1", {}, name, p && !p.running && badge("Stopped")), h("div", { class: "state" }, p ? [p.running?.env, short(p.folder)].filter(Boolean).join(" · ") : "Looking…")), wait), tabs, at.tab === "overview" && code.card(name, at.computer), h("p", { class: "soft" }, "Looking…")];
+  }
   const { info, status } = detail;
   const running = status.environment !== "not running" ? status.environment : null;
   const doing = busy();
@@ -477,7 +493,7 @@ function projectPage() {
       !doing && !running && pick && button(`Start ${pick.env}`, () => begin(pick.env), "main", "play")),
     doing && h("div", { class: "card", role: "status" }, h("h2", {}, `${{ start: "Starting", stop: "Stopping", seed: "Filling the database", press: "Running", init: "Setting up", share: "Sharing", login: "Signing in", save: "Saving", restore: "Going back" }[doing.op] ?? "Working"}…`), h("pre", {}, doing.lines.length ? doing.lines.flatMap((l) => [...linked(l), "\n"]) : "One moment"), doing.op === "press" && button("Stop this", quietly(async () => { await ask("press_stop", { project: name }); toast("Stopping it"); }), "", "stop")),
     failed && h("div", { class: "card problem", role: "alert" }, h("h2", {}, "That didn't work"), h("pre", {}, linked(failed)), h("div", { class: "buttons" }, button("Let an agent fix it", () => toAgent(name, running ?? pick?.env, failed), "main"), button("Close", () => { delete jobs[`${at.computer}/${name}`]; draw(); }))),
-    h("div", { class: "tabs" }, TABS.map(([tab, text]) => h("button", { type: "button", "aria-current": at.tab === tab ? "page" : null, "data-focus": `tab ${tab}`, onclick: () => { at.env = null; at.tab = tab; draw(); if (tab === "logs") refresh(); } }, text))),
+    tabs,
     ...[pages[at.tab](info, status, running, pick, begin)].flat(),
   ];
 }
@@ -494,6 +510,7 @@ function overviewTab(info, status, running, pick, begin) {
   const env = info.envs.find((e) => e.env === running) ?? pick;
   const can = !busy();
   return [
+    code.card(name, at.computer),
     h("div", { class: "card" }, h("h2", {}, "Apps"), apps.map((a) => h("div", { class: "row" }, icon(a.state === "stopped" ? "" : a.state === "running" ? "on" : a.state === "starting" ? "wait" : "wrong"),
       h("div", { class: "grow" }, h("div", { class: "name" }, a.app, a.state !== "stopped" && badge(a.state, a.problem ? "wrong" : a.state === "running" ? "on" : "warn"), a.state !== "stopped" && used(a.app) && badge(used(a.app)), a.limited && badge("Limited", "warn")), h("div", { class: "state" }, [a.address && !at.computer && a.address.replace("http://", ""), ((x) => (a.state !== "stopped" && x?.now) || x?.run)(info.apps.find((x) => x.app === a.app)), a.limited && `limited: ${a.limited}`].filter(Boolean).join(" · ")), a.problem && [h("pre", {}, a.problem), button("Let an agent fix it", () => toAgent(name, running, `${a.app} stopped with an error:\n${a.problem}`), "main")]),
       a.address && button("Open", () => openApp(name, a), "", "open"), a.state !== "stopped" && button("Logs", () => see(a.app)), a.state === "stopped" && can && env && button("Start", () => press(name, "start", env.env, env.protected, { only: [a.app] }), "", "play")))),
@@ -940,4 +957,9 @@ at.phone = (await own("device")).phone;
 await quietly(reloadComputers)();
 draw();
 refresh();
+code.goOn((computer, project) => {
+  if (computer !== at.computer) { if (!computers.computers.some((c) => c.key === computer)) return false; at.computer = computer; }
+  visit("project", { project });
+  return true;
+});
 if (!at.phone) own("older").then((found) => { older = found; if (found.length) draw(); }).catch(() => {});

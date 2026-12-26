@@ -16,18 +16,25 @@ const ACCENTS = {
   orchid: { label: "Orchid", of: [["#e46bd0", "#ec88db", "#f2a6e5", "#25061f"], ["#b0369b", "#a0308d", "#a12f8e", "#ffffff"], ["#f08add", "#f5a7e8", "#f8bfee", "#25061f"]] },
   graphite: { label: "Graphite", of: [["#e4e6eb", "#ffffff", "#e4e6eb", "#111216"], ["#2a2d34", "#3a3e47", "#2a2d34", "#ffffff"], ["#ffffff", "#ffffff", "#ffffff", "#000000"]] },
 };
+// Code, for each family of themes: keywords, strings, numbers, types, functions, properties, comments, signs.
+const CODE = [
+  ["#c4a8ff", "#e9bf8b", "#ffa58c", "#7ed3df", "#8fbcff", "#cdd6e8", "#969dad", "#b3b9c6"],
+  ["#6f2dbd", "#7d4300", "#9c340f", "#0a6370", "#1b4fc0", "#26344f", "#5a606e", "#4a505e"],
+  ["#d9c4ff", "#ffd49c", "#ffbfa8", "#a0e9f2", "#b3d2ff", "#ffffff", "#bcc1cd", "#e2e2e6"],
+];
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 
 /** The CSS variables of a look. */
 function look(theme, accent) {
   const t = THEMES[theme] ?? THEMES[systemDark.matches ? "dark" : "light"];
   const [main, hover, text, on] = (ACCENTS[accent] ?? ACCENTS.ember).of[t.family];
+  const code = Object.fromEntries(["key", "str", "num", "type", "fun", "prop", "note", "sign"].map((name, i) => [`--c-${name}`, CODE[t.family][i]]));
   const ink = (n) => `rgb(${t.ink} / ${t.lines[n]})`;
   return {
     "--bg": t.bg, "--side": t.side, "--s1": t.s1, "--s2": t.s2, "--s3": t.s3, "--thumb": t.thumb, "--nav": t.nav, "--code": t.code,
     "--line": ink(0), "--line-strong": ink(1), "--edge": ink(2), "--hover": ink(3),
     "--text": t.text[0], "--soft": t.text[1], "--faint": t.text[2], "--good": t.status[0], "--warn": t.status[1], "--bad": t.status[2], "--tint": t.soft,
-    "--accent": main, "--accent-hover": hover, "--accent-text": text, "--on-accent": on, "color-scheme": t.family === 1 ? "light" : "dark",
+    ...code, "--accent": main, "--accent-hover": hover, "--accent-text": text, "--on-accent": on, "color-scheme": t.family === 1 ? "light" : "dark",
   };
 }
 

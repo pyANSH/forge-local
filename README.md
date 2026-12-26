@@ -99,6 +99,16 @@ Tailscale is off, Forge is closed or the project isn't running. If a program on 
   switching device access off, also ends what it has open, within seconds.
 - Android pauses apps in the background, so Forge shows a notification while the browser uses it. "Stop" there ends it.
 
+## Reading code on the phone
+
+"Review code" on a project shows what your agents changed, in the project's folder and in every git worktree of it, newest first:
+what isn't committed yet, the whole branch since it left its base, or one commit. Any other file is there too, and a search.
+Tap a line to comment on it, then send the review: to a new thread in T3 Code, which gets the folder, the branch and each
+comment with its lines, or copied for another agent. When a file changes again after you read it, "Next" stops only at what
+is new. The phone keeps no files, only where you were, short marks of the lines you read, and your comments with the lines
+they are about. Everything is read on the computer when you look, and it stays as it is: Forge writes nothing into the project. When an agent commits what you are reading, the
+review goes on in the commit, with your comments and what you have read. A project without git can be read as well, without changes.
+
 ## Ideas
 
 - **Project**: a folder. **App**: something in it that runs. **Environment**: a named set of variables plus where each
@@ -135,6 +145,11 @@ Tailscale is off, Forge is closed or the project isn't running. If a program on 
   public links or secret values. See Coding agents.
 - Known secrets are hidden in logs, and coding agents are given variable names only. That stops accidents, not intent: an
   agent that can change an app's code can make the app print its values.
+
+- Code that is read on a phone comes from the project's folder, its repositories and their worktrees only; links that lead out are not
+  followed. Git runs none of the programs that a repository names in its settings, and doesn't go to the network. Files like `.env`, keys
+  and credentials are listed, but their content stays on the computer, older versions too. Values Forge has for the
+  project are hidden wherever they stand in the code. A secret that Forge doesn't know, in a file with a harmless name, is shown.
 
 ### What waits for you
 
@@ -224,7 +239,7 @@ nothing is limited for it.
   only draws and asks, so a closed window takes no memory.
 - `cargo test -p forge-app` presses the window's buttons with a made-up engine. With `FORGE_SHOTS=<folder>` it also draws
   every page there.
-- `cargo test` and `node --test tests/gate.mjs`, then `tests/e2e.sh <part>` for switch, guards, agent, public, keeper, devices, hostile, links, buttons, helper, setup, away and approve
+- `cargo test` and `node --test tests/gate.mjs tests/code-page.mjs`, then `tests/e2e.sh <part>` for switch, guards, agent, public, keeper, devices, hostile, links, buttons, helper, setup, away and approve
   against the real Docker. `FORGE_WINDOWS=1 FORGE_BIN=/mnt/c/.../forge.exe` runs them with a Windows build from WSL,
   without what a person has to answer. They use a copy of the command without the window beside it, as on a server; `approve` is the one with it.
 - Installers: `node app/build.mjs --formats nsis`, or `dmg`, or `deb,appimage`, each on its own system.
@@ -232,8 +247,10 @@ nothing is limited for it.
 - Android: `npx @tauri-apps/cli@2 android build --apk --target aarch64 --split-per-abi` in `app/`, with `FORGE_ANDROID_KEY`
   naming a properties file with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`. An update installs only when it
   is signed with the same key, so keep that key.
-- The font is Inter, under the licence in `app/ui/fonts/OFL.txt`.
+- The fonts are Inter and, for code on the phone, JetBrains Mono, under the licence in `app/ui/fonts/OFL.txt`. Code is shown by
+  CodeMirror: `npm ci && npm run build` in `app/vendor-src/` makes `app/ui/vendor/codemirror.js` again.
 
 ## License
 
-MIT, see `LICENSE`. The Inter font in `app/ui/fonts/` has its own license, `OFL.txt`.
+MIT, see `LICENSE`. The fonts in `app/ui/fonts/` have their own license, `OFL.txt`, and CodeMirror in
+`app/ui/vendor/` its own (MIT), `LICENSES.txt`.

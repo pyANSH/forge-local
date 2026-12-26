@@ -352,9 +352,10 @@ const CODE: &str = "Whoever ran this command gets a code. The device that uses i
 // ---- forge ask ----
 
 /// Requests that need nobody: they look, or an agent may do them anyway.
-const OPEN: [&str; 44] = [
+const OPEN: [&str; 50] = [
     "job", "overview", "project", "status", "bypass", "activity", "ports", "usage", "limits", "running", "logs", "folders", "agents", "devices", "settings", "older", "computers", "shell_command",
     "clean_look", "env_import_look", "env_vault_look", "env_revert_look", "forward",
+    "code_places", "code_changes", "code_diff", "code_tree", "code_file", "code_find",
     "add", "look_in", "import", "stop", "press_stop", "save", "share", "unshare", "login", "orbit_connect", "orbit_forget", "limits_set", "project_limits_set", "run_in", "connect_wsl", "sync", "open", "close_here",
     "env_add", "env_service", "env_aws",
 ];
@@ -512,7 +513,7 @@ fn other(s: &Store, computer: Option<&str>, op: &str, a: &Map<String, Value>, wo
         "move_from_wsl" => "Take over the projects of an older Forge",
         "remove_device" => "Remove a paired device",
         "forget" => "Forget a paired computer",
-        "agent" => "Give a coding agent a job in your name",
+        "agent" | "code_send" => "Give a coding agent a job in your name",
         "offer" => "Let a new device in",
         "pair" => "Pair this computer with another one",
         "home" => "Change which networks count as your home",
@@ -643,7 +644,7 @@ mod tests {
             assert!(judged(Some("far"), op, "{}").is_err(), "{op}");
         }
         assert!(!judged(None, "pair", r#"{"code":"forge:secret"}"#).unwrap().unwrap().text.contains("secret"));
-        for op in ["forget", "agent", "move_from_wsl", "env_vault"] {
+        for op in ["forget", "agent", "code_send", "move_from_wsl", "env_vault"] {
             assert!(judged(None, op, r#"{"key":"far","project":"shop","distribution":"U"}"#).map(|q| q.is_some() || op == "env_vault").unwrap(), "{op}");
         }
         // Never from a command line, and nothing Forge has no words for.
@@ -652,7 +653,7 @@ mod tests {
                 assert!(judged(computer, op, r#"{"id":1,"yes":true}"#).is_err(), "{op}");
             }
         }
-        for op in ["overview", "logs", "stop", "env_set", "forward"] {
+        for op in ["overview", "logs", "stop", "env_set", "forward", "code_places", "code_find"] {
             assert!(judged(None, op, "{}").unwrap().is_none(), "{op}");
         }
     }

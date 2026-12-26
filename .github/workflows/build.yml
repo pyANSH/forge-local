@@ -20,7 +20,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: cargo test --locked -p forge -p forge-app
-      - run: node --test tests/gate.mjs
+      - run: node --test tests/gate.mjs tests/code-page.mjs
       - run: node app/build.mjs --target ${{ matrix.target }} --formats ${{ matrix.formats }}
       - uses: actions/upload-artifact@v4
         with:

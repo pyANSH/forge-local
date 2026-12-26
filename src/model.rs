@@ -33,6 +33,9 @@ pub struct State {
     /// The key Orbit gave this Forge, so it can ask whether gaming mode is on. Sealed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orbit: Option<String>,
+    /// The one pairing code that waits for a device: until when, and the code. Sealed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offer: Option<String>,
     /// Bypass mode: until when agents may do what otherwise waits for a person.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bypass: Option<Bypass>,

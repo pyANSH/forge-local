@@ -3,9 +3,10 @@
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Call<'a> {
@@ -52,8 +53,37 @@ impl Docker {
         Ok(out)
     }
 
+    /// The same for a program that may hang or never stop talking: after `limit`, or more than `most` bytes, it is
+    /// ended together with everything it started. Inside WSL only `timeout` in front of it reaches those.
+    pub fn output_within<S: AsRef<str>>(&self, program: &str, args: &[S], options: &Call, limit: Duration, most: usize) -> Result<Output> {
+        let end = Instant::now() + limit;
+        let mut child = self.begin(program, args, options, true)?.0;
+        let (out, err) = (read_most(child.stdout.take().context("output")?, most), read_most(child.stderr.take().context("output")?, 1 << 20));
+        let left = || end.saturating_duration_since(Instant::now());
+        let stdout = out.recv_timeout(left()).ok().filter(|o| o.len() <= most);
+        let done = stdout.and_then(|stdout| {
+            let stderr = err.recv_timeout(left()).ok()?;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return Some(Output { status, stdout, stderr }),
+                    Ok(None) if !left().is_zero() => std::thread::sleep(Duration::from_millis(3)),
+                    _ => return None,
+                }
+            }
+        });
+        if done.is_none() {
+            end_group(&mut child);
+        }
+        done.with_context(|| if left().is_zero() { "it took too long, so Forge stopped waiting. Try again in a moment" } else { "it is too much to show" })
+    }
+
     /// Starts a program with its output captured.
     pub fn start<S: AsRef<str>>(&self, program: &str, args: &[S], options: &Call) -> Result<Running> {
+        self.begin(program, args, options, false)
+    }
+
+    /// `group`: with what it starts it can be ended as one, see `end_group`.
+    fn begin<S: AsRef<str>>(&self, program: &str, args: &[S], options: &Call, #[allow(unused)] group: bool) -> Result<Running> {
         let mut input = Vec::new();
         let mut command = match self {
             Self::Here => {
@@ -75,6 +105,16 @@ impl Docker {
                 c
             }
         };
+        #[cfg(unix)]
+        if group {
+            unsafe extern "C" {
+                fn setsid() -> i32;
+            }
+            // A session of its own, not only a group: a login shell that belongs to a terminal and isn't in front there
+            // stops itself, and `forge serve` runs at one.
+            // SAFETY: setsid is one of the calls that are allowed between fork and exec, and nothing else happens there.
+            unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+        }
         input.extend(options.stdin.unwrap_or_default());
         command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() });
         let mut child = command.spawn().with_context(|| match (self, program) {
@@ -304,6 +344,41 @@ impl Running {
         let stderr = errors.join().map_err(|_| anyhow::anyhow!("{program} couldn't be read"))??;
         Ok(Output { status: self.0.wait()?, stdout, stderr })
     }
+}
+
+/// Reads on its own thread, up to one byte more than `most`: by that one it shows that there was more.
+fn read_most(from: impl Read + Send + 'static, most: usize) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        from.take(most as u64 + 1).read_to_end(&mut bytes).ok();
+        tell.send(bytes).ok();
+    });
+    told
+}
+
+/// Asks a program and what it started to end, so it can clean up after itself, and a second later doesn't ask any more.
+fn end_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        let group = -(child.id() as i32);
+        // SAFETY: only sends signals, to the group that `begin` made for this child, which wasn't waited for yet.
+        unsafe { kill(group, 15) };
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: as above; a group that is gone is an error nobody minds.
+        unsafe { kill(group, 9) };
+    }
+    // Before the first one is gone: Windows finds the others only through it.
+    #[cfg(windows)]
+    command("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).output().ok();
+    child.kill().ok();
+    child.wait().ok();
 }
 
 fn is_env_file(name: &str) -> bool {

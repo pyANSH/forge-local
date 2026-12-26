@@ -957,30 +957,47 @@ fn sensitive(name: &str, value: &str) -> bool {
 
 /// Hides known secrets, also when an app prints them itself.
 pub fn mask(text: &str, values: &Values) -> String {
-    let chosen: Vec<(&str, &str)> = values.iter().filter(|(k, v)| sensitive(k, v)).map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    // As written in JSON, and line by line: a log can cut a key file in the middle.
-    let escaped: Vec<(&str, String)> = chosen.iter().map(|(k, v)| (*k, serde_json::to_string(v).unwrap_or_default().trim_matches('"').to_string())).collect();
-    let mut secrets: Vec<(&str, &str)> = chosen.clone();
-    secrets.extend(escaped.iter().filter(|(_, v)| v.len() >= 6).map(|(k, v)| (*k, v.as_str())));
-    secrets.extend(chosen.iter().filter(|(_, v)| v.contains('\n')).flat_map(|(k, v)| v.lines().filter(|l| l.trim().len() >= 12).map(|l| (*k, l.trim()))));
-    for (name, value) in values {
-        // postgres://user:password@host
-        let Some((login, _)) = value.split_once("://").and_then(|(_, r)| r.rsplit_once('@')) else { continue };
-        let (user, password) = login.split_once(':').unwrap_or((login, ""));
-        if password.len() >= 4 {
-            secrets.push((name, password));
+    Masks::of(values.iter().map(|(k, v)| (k.as_str(), v.as_str()))).hide(text, false)
+}
+
+/// The secrets among some values, longest first, each with the name that stands in its place.
+pub struct Masks(pub Vec<(String, String)>);
+
+impl Masks {
+    pub fn of<'a>(values: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Self {
+        let chosen: Vec<(&str, &str)> = values.clone().filter(|(k, v)| sensitive(k, v)).collect();
+        // As written in JSON, and line by line: a log can cut a key file in the middle.
+        let escaped: Vec<(&str, String)> = chosen.iter().map(|(k, v)| (*k, serde_json::to_string(v).unwrap_or_default().trim_matches('"').to_string())).collect();
+        let mut secrets: Vec<(&str, &str)> = chosen.clone();
+        secrets.extend(escaped.iter().filter(|(_, v)| v.len() >= 6).map(|(k, v)| (*k, v.as_str())));
+        secrets.extend(chosen.iter().filter(|(_, v)| v.contains('\n')).flat_map(|(k, v)| v.lines().filter(|l| l.trim().len() >= 12).map(|l| (*k, l.trim()))));
+        for (name, value) in values {
+            // postgres://user:password@host
+            let Some((login, _)) = value.split_once("://").and_then(|(_, r)| r.rsplit_once('@')) else { continue };
+            let (user, password) = login.split_once(':').unwrap_or((login, ""));
+            if password.len() >= 4 {
+                secrets.push((name, password));
+            }
+            // https://token@github.com, also with nothing or GitHub's filler for a password
+            if user.len() >= 16 && !user.contains(['/', '?', '#']) && (password.len() < 4 || password == "x-oauth-basic") {
+                secrets.push((name, user));
+            }
         }
-        // https://token@github.com, also with nothing or GitHub's filler for a password
-        if user.len() >= 16 && !user.contains(['/', '?', '#']) && (password.len() < 4 || password == "x-oauth-basic") {
-            secrets.push((name, user));
+        secrets.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        Self(secrets.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    }
+
+    /// `keep_lines`: a secret of several lines leaves as many behind, so line numbers stay right.
+    pub fn hide(&self, text: &str, keep_lines: bool) -> String {
+        let mut out = text.to_string();
+        for (name, value) in &self.0 {
+            if out.contains(value.as_str()) {
+                let lines = if keep_lines { value.matches('\n').count() } else { 0 };
+                out = out.replace(value.as_str(), &format!("[{name}]{}", "\n".repeat(lines)));
+            }
         }
+        out
     }
-    secrets.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    let mut out = text.to_string();
-    for (name, value) in secrets {
-        out = out.replace(value, &format!("[{name}]"));
-    }
-    out
 }
 
 fn only_errors(text: &str) -> String {

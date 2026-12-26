@@ -127,7 +127,8 @@ pub fn start(store: &Store, project: &str, with: &str, wish: &Wish, here: bool) 
         }
         "claude" => bail!("Claude Code opens in a terminal on the screen of {} itself, so it can't open from another device. Choose T3 Code, or copy what to ask", crate::net::own_name()),
         "t3" => {
-            start_t3(&d, project, &root, &text, wish.error.is_some())?;
+            let title = format!("Forge: {} {project}", if wish.error.is_some() { "fix" } else { "buttons for" });
+            start_t3(&d, None, &root, &text, &title)?;
             Ok(json!({"said": "A new thread in T3 Code works on it"}))
         }
         other => bail!("{other} can't be started from here"),
@@ -227,15 +228,31 @@ fn begin(program: &mut std::process::Command) -> Result<()> {
     Ok(())
 }
 
-fn start_t3(d: &Docker, project: &str, root: &Path, text: &str, fix: bool) -> Result<()> {
-    let title = format!("Forge: {} {project}", if fix { "fix" } else { "buttons for" });
+/// Whether T3 Code is there, without a look for the others.
+pub fn has_t3(d: &Docker) -> bool {
+    if !has_shell(d) {
+        return command("where").arg("t3").output().is_ok_and(|o| o.status.success());
+    }
+    let script = format!("{SHELL}{FIND_T3}[ -x \"$t3\" ] && echo t3");
+    d.output_within("sh", &["-c", &script], &Call::default(), std::time::Duration::from_secs(10), 1 << 20).is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l == "t3"))
+}
+
+/// A new thread in T3 Code works on `text`. `at`: the folder it is about, when that is another one than the project's,
+/// as a worktree. T3 Code opens a thread there when it knows the folder, and in the project's otherwise: adding every
+/// worktree would fill its list of projects.
+pub fn start_t3(d: &Docker, at: Option<&str>, root: &Path, text: &str, title: &str) -> Result<()> {
     if !has_shell(d) {
         let run = |args: &[&str], input: &str| d.output("cmd", &[&["/C", "t3"], args].concat(), &Call { stdin: Some(input.as_bytes()), ..Default::default() });
         let root = &*root.to_string_lossy();
-        let thread = ["thread", "start", root, "-", "--title", &title];
-        if !run(&thread, text)?.status.success() {
+        let thread = |folder: &str| run(&["thread", "start", folder, "-", "--title", title], text);
+        // cmd reads some signs in the name of a folder as orders. The text names that folder anyway.
+        let began = match at.filter(|at| !at.contains(['&', '|', '<', '>', '^', '%', '!', '"'])) {
+            Some(at) => thread(at)?.status.success(),
+            None => false,
+        };
+        if !began && !thread(root)?.status.success() {
             run(&["project", "add", root], "")?;
-            let out = run(&thread, text)?;
+            let out = thread(root)?;
             if !out.status.success() {
                 bail!("T3 Code didn't take the job. Is it open? {}", String::from_utf8_lossy(&out.stderr).trim());
             }
@@ -243,9 +260,10 @@ fn start_t3(d: &Docker, project: &str, root: &Path, text: &str, fix: bool) -> Re
         run(&["app", root], "").ok();
         return Ok(());
     }
+    let first = at.map_or(String::new(), |at| format!("(cd -- {} && begin) >/dev/null 2>&1 || ", quoted(at)));
     let script = format!(
-        "{SHELL}{FIND_T3}[ -x \"$t3\" ] || {{ echo 'T3 Code was not found'; exit 1; }}\ncd {folder} || exit 1\ntext=$(cat)\nbegin() {{ printf '%s' \"$text\" | \"$t3\" thread start . - --title {title}; }}\nbegin >/dev/null 2>&1 || {{ \"$t3\" project add . >/dev/null 2>&1 </dev/null; begin; }} || exit 1\n\"$t3\" app . >/dev/null 2>&1 </dev/null\ntrue",
-        folder = quoted(&d.path(root)?), title = quoted(&title)
+        "{SHELL}{FIND_T3}[ -x \"$t3\" ] || {{ echo 'T3 Code was not found'; exit 1; }}\ncd {folder} || exit 1\ntext=$(cat)\nbegin() {{ printf '%s' \"$text\" | \"$t3\" thread start . - --title {title}; }}\n{first}begin >/dev/null 2>&1 || {{ \"$t3\" project add . >/dev/null 2>&1 </dev/null; begin; }} || exit 1\n\"$t3\" app . >/dev/null 2>&1 </dev/null\ntrue",
+        folder = quoted(&d.path(root)?), title = quoted(title)
     );
     sh(d, &script, text).map(|_| ()).map_err(|e| {
         let hint = if e.to_string().contains("default model") { "Choose a default model in the settings of T3 Code first" } else { "T3 Code didn't take the job. Is it open?" };

@@ -195,6 +195,22 @@ print('let go' if 8<time.time()-t<20 else 'after %d s' % (time.time()-t))" >"$wo
   is "starts a project" "$(phone start "{\"project\":\"$name\",\"env\":\"demo\"}" --computer "$key")" '"state":"running"'
   out=$(phone project "{\"project\":\"$name\"}" --computer "$key"); is "sees names" "$out" API_KEY; not "never values" "$out" realapikey123
   not "logs without keys" "$(phone logs "{\"project\":\"$name\",\"part\":\"api\"}" --computer "$key")" realapikey123
+  # Reading the code: the shop is a repository now, with a worktree in which something changed.
+  g() { git -c user.name=E2E -c user.email=e2e@example.com -C "$@"; }
+  g "$work/shop" init -q; echo 'const old = 1' >"$work/shop/api/a file.js"; g "$work/shop" add -A -f; g "$work/shop" commit -qm "first one"; g "$work/shop" worktree add -q -b fix/e2e "$work/fix-tree"
+  echo 'const key = "realapikey123"' >"$work/fix-tree/api/a file.js"; echo 'API_KEY=another-secret' >"$work/fix-tree/api/.env"; ln -s /etc/hostname "$work/fix-tree/out.txt"
+  code() { local more=${2:-}; phone "$1" "{\"project\":\"$name\"${place:+,\"place\":\"$place\"}${more:+,$more}}" --computer "$key"; }
+  place=; out=$(code code_places); is "sees the worktrees" "$out" '"branch":"fix/e2e"'; is "with what is on them" "$out" '"subject":"first one"'
+  place=$(python3 -I -c 'import json,sys; print(next(p["id"] for p in json.loads(sys.argv[1])["places"] if p["branch"] == "fix/e2e"))' "$out")
+  is "what changed there" "$(code code_changes '"of":"work"')" '"path":"api/a file.js"'
+  out=$(code code_diff '"of":"work","path":"api/a file.js"'); is "a change, without a known key" "$out" '"new":"const key = \"[API_KEY]\"\n"'; is "and what it was" "$out" 'const old = 1'
+  out=$(code code_diff '"of":"work","path":"api/.env"')$(code code_file '"path":"api/.env"'); is "a file with secrets is only named" "$out" '"secret":true'; not "in no version" "$out" another-secret
+  not "nor found" "$(code code_find '"text":"API_KEY=","word":false')" another-secret; is "search" "$(code code_find '"text":"const key","word":true')" '"line":1'
+  is "all files" "$(code code_tree)" '"api/a file.js"'; is "nothing outside" "$(code code_file '"path":"out.txt"') $(code code_file '"path":"../shop/api/server.js"')" "outside this folder"
+  review="{\"project\":\"$name\",\"place\":\"$place\",\"of\":\"work\",\"note\":\"\",\"with\":\"copy\",\"comments\":[{\"path\":\"api/a file.js\",\"line\":1,\"side\":\"new\",\"quote\":\"const key\",\"text\":\"Take it out\"}]}"
+  is "no review in a person's name" "$(phone code_send "$review" --computer "$key" </dev/null)" "needs a person"
+  out=$(FORGE_HOME=$homes/phone person "" $forge ask code_send "$review" --computer "$key")
+  is "a review names the folder and the line" "$out" "fix-tree"; is "with the comment" "$out" "api/a file.js:1"
   is "can't let others in" "$(phone offer '{}' --computer "$key")" "happens at the computer itself"
   is "nor answer a question from a command line" "$(phone approve '{"id":1,"yes":true}' --computer "$key") $(phone approvals '{}' --computer "$key" </dev/null)" "never from the command line"
   FORGE_HOME=$homes/phone $forge ask open "{\"project\":\"$name\",\"app\":\"web\"}" --computer "$key" --hold >"$work/open" 2>&1 & holder=$!

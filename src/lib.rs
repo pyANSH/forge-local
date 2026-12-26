@@ -8,6 +8,7 @@ pub mod ask;
 pub mod aws;
 pub mod bypass;
 pub mod clean;
+pub mod code;
 pub mod detect;
 pub mod docker;
 pub mod dotenv;

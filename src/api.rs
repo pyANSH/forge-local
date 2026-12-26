@@ -4,7 +4,7 @@
 use crate::docker::{Call, Container, Docker, distributions};
 use crate::model::{ALL_APPS, Button, Place, Store, Way, check_name, check_variable};
 use crate::run::{self, Options};
-use crate::{approve, ask, aws, bypass, clean, detect, dotenv, helper, import as bring, link, mcp, net, power, services, share};
+use crate::{approve, ask, aws, bypass, clean, code, detect, dotenv, helper, import as bring, link, mcp, net, power, services, share};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -306,6 +306,14 @@ fn quick(op: &str, a: &Value) -> Result<Value> {
         "folders" => folders(store, a["path"].as_str().unwrap_or_default())?,
         "agents" => helper::offer(store, get("project")?, false)?,
         "agent" => helper::start(store, get("project")?, get("with")?, &wish(a), false)?,
+        // Reading the code, see code.rs.
+        "code_places" => code::places(store, get("project")?)?,
+        "code_changes" => code::changes(store, get("project")?, get("place")?, get("of")?)?,
+        "code_diff" => code::diff(store, get("project")?, get("place")?, get("of")?, get("path")?)?,
+        "code_tree" => code::tree(store, get("project")?, get("place")?)?,
+        "code_file" => code::file(store, get("project")?, get("place")?, get("path")?, a["at"].as_str())?,
+        "code_find" => code::find(store, get("project")?, get("place")?, get("text")?, a["word"].as_bool() == Some(true))?,
+        "code_send" => code::send(store, get("project")?, get("place")?, a)?,
         "button_set" => {
             let mut button: Button = serde_json::from_value(a["button"].clone()).context("button")?;
             button.agent = a["agent"].as_bool().unwrap_or(false);

@@ -4,7 +4,7 @@ default-members = [".", "app/window"]
 
 [package]
 name = "forge"
-version = "0.7.0"
+version = "0.8.0"
 license = "MIT"
 edition = "2024"
 description = "Pick a project, pick an environment, press start."
